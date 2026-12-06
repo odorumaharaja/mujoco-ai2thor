@@ -20,8 +20,9 @@ build/
 .coverage
 htmlcov/
 
-# Generated demo outputs
+# Generated demo & mesh outputs
 example_outputs/
+imported_mjcf*/
 
 # OS & editor files
 .DS_Store

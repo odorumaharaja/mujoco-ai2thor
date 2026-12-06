@@ -457,3 +457,162 @@ def test_multi_robot_bodies_rendered_simultaneously():
         # Independent arm joint actuation for Robot 1
         ev = c.step("SetRobotJoints", lift=0.25, shoulder=0.4, agentId=1)
         assert ev.events[1].metadata["lastActionSuccess"] is True
+
+
+def test_unity_yaml_scene_importer(tmp_path):
+    """Verify parsing Unity .unity/.prefab/.meta YAML into MuJoCo MJCF & Controller."""
+    assets_dir = tmp_path / "Assets"
+    prefabs_dir = assets_dir / "Prefabs"
+    scenes_dir = assets_dir / "Scenes"
+    prefabs_dir.mkdir(parents=True)
+    scenes_dir.mkdir(parents=True)
+
+    apple_guid = "0123456789abcdef0123456789abcdef"
+    (prefabs_dir / "Apple.prefab.meta").write_text(f"fileFormatVersion: 2\nguid: {apple_guid}\n", encoding="utf-8")
+    (prefabs_dir / "Apple.prefab").write_text(
+        "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n"
+        "--- !u!1 &10\nGameObject:\n  m_Name: Apple\n  m_IsActive: 1\n"
+        "--- !u!65 &20\nBoxCollider:\n  m_GameObject: {fileID: 10}\n  m_Size: {x: 0.11, y: 0.11, z: 0.11}\n  m_Center: {x: 0, y: 0, z: 0}\n"
+        "--- !u!114 &30\nMonoBehaviour:\n  m_GameObject: {fileID: 10}\n  Type: Apple\n",
+        encoding="utf-8",
+    )
+
+    scene_file = scenes_dir / "FloorPlan1_physics.unity"
+    scene_file.write_text(
+        "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n"
+        "--- !u!1 &100\nGameObject:\n  m_Name: DiningTable_1\n  m_IsActive: 1\n"
+        "--- !u!4 &101\nTransform:\n  m_GameObject: {fileID: 100}\n  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}\n  m_LocalPosition: {x: 1.0, y: 0.375, z: 1.5}\n  m_LocalScale: {x: 1, y: 1, z: 1}\n  m_Father: {fileID: 0}\n"
+        "--- !u!65 &102\nBoxCollider:\n  m_GameObject: {fileID: 100}\n  m_Size: {x: 1.2, y: 0.75, z: 0.9}\n  m_Center: {x: 0, y: 0, z: 0}\n"
+        "--- !u!114 &103\nMonoBehaviour:\n  m_GameObject: {fileID: 100}\n  Type: DiningTable\n"
+        "--- !u!1 &110\nGameObject:\n  m_Name: Col (1)\n  m_IsActive: 1\n"
+        "--- !u!4 &111\nTransform:\n  m_GameObject: {fileID: 110}\n  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}\n  m_LocalPosition: {x: -2.0, y: 1.0, z: 0.0}\n  m_LocalScale: {x: 1, y: 1, z: 1}\n  m_Father: {fileID: 0}\n"
+        "--- !u!65 &112\nBoxCollider:\n  m_GameObject: {fileID: 110}\n  m_Size: {x: 0.1, y: 2.0, z: 2.0}\n  m_Center: {x: 0, y: 0, z: 0}\n"
+        "--- !u!1 &120\nGameObject:\n  m_Name: Col (1)\n  m_IsActive: 1\n"
+        "--- !u!4 &121\nTransform:\n  m_GameObject: {fileID: 120}\n  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}\n  m_LocalPosition: {x: 2.0, y: 1.0, z: 0.0}\n  m_LocalScale: {x: 1, y: 1, z: 1}\n  m_Father: {fileID: 0}\n"
+        "--- !u!65 &122\nBoxCollider:\n  m_GameObject: {fileID: 120}\n  m_Size: {x: 0.1, y: 2.0, z: 2.0}\n  m_Center: {x: 0, y: 0, z: 0}\n"
+        "--- !u!1001 &200\nPrefabInstance:\n  m_Modification:\n    m_TransformParent: {fileID: 101}\n    m_Modifications:\n    - target: {fileID: 400, guid: " + apple_guid + ", type: 3}\n      propertyPath: m_LocalPosition.x\n      value: 0.2\n    - target: {fileID: 400, guid: " + apple_guid + ", type: 3}\n      propertyPath: m_LocalPosition.y\n      value: 0.45\n    - target: {fileID: 400, guid: " + apple_guid + ", type: 3}\n      propertyPath: m_LocalPosition.z\n      value: -0.1\n",
+        encoding="utf-8",
+    )
+
+    with Controller(scene=str(scene_file), width=96, height=72) as c:
+        ev = c.last_event
+        assert ev.frame is not None and ev.frame.shape == (72, 96, 3)
+        apples = ev.objects_by_type("Apple")
+        tables = ev.objects_by_type("DiningTable")
+        assert len(apples) == 1
+        assert len(tables) == 1
+        # World position = DiningTable (1.0, 0.375, 1.5) + local (0.2, 0.45, -0.1) = (1.2, 0.825, 1.4)
+        apos = apples[0]["position"]
+        assert apos["x"] == pytest.approx(1.2, abs=0.05)
+        assert apos["z"] == pytest.approx(1.4, abs=0.05)
+        assert apos["y"] > 0.7
+
+
+def test_metadata_json_importer(tmp_path):
+    """Verify Method 2: loading a dumped AI2-THOR event.metadata JSON into Controller."""
+    import json
+
+    meta_file = tmp_path / "FloorPlan1_meta.json"
+    meta = {
+        "sceneName": "FloorPlan1",
+        "agent": {
+            "position": {"x": 0.5, "y": 0.9, "z": -1.0},
+            "rotation": {"x": 0.0, "y": 0.0, "z": 0.0},
+            "cameraHorizon": 10.0,
+        },
+        "objects": [
+            {
+                "objectId": "CounterTop|+00.00|+00.84|+01.50",
+                "objectType": "CounterTop",
+                "name": "CounterTop_1",
+                "position": {"x": 0.0, "y": 0.42, "z": 1.5},
+                "axisAlignedBoundingBox": {
+                    "center": {"x": 0.0, "y": 0.42, "z": 1.5},
+                    "size": {"x": 1.6, "y": 0.84, "z": 0.8},
+                },
+                "pickupable": False,
+                "receptacle": True,
+            },
+            {
+                "objectId": "Apple|+00.10|+00.90|+01.50",
+                "objectType": "Apple",
+                "name": "Apple_1",
+                "position": {"x": 0.1, "y": 0.90, "z": 1.5},
+                "axisAlignedBoundingBox": {
+                    "center": {"x": 0.1, "y": 0.90, "z": 1.5},
+                    "size": {"x": 0.11, "y": 0.11, "z": 0.11},
+                },
+                "pickupable": True,
+                "sliceable": True,
+            },
+            {
+                "objectId": "Stool|-00.50|+00.30|+00.50",
+                "objectType": "Stool",
+                "name": "Stool_1",
+                "position": {"x": -0.5, "y": 0.30, "z": 0.5},
+                "axisAlignedBoundingBox": {
+                    "center": {"x": -0.5, "y": 0.30, "z": 0.5},
+                    "size": {"x": 0.36, "y": 0.60, "z": 0.36},
+                },
+                "pickupable": False,
+                "receptacle": True,
+            },
+        ],
+    }
+    meta_file.write_text(json.dumps(meta), encoding="utf-8")
+
+    with Controller(scene=str(meta_file), width=96, height=72) as c:
+        ev = c.last_event
+        assert ev.frame is not None and ev.frame.shape == (72, 96, 3)
+        assert ev.metadata["agent"]["position"]["x"] == pytest.approx(0.5, abs=1e-4)
+        assert ev.metadata["agent"]["position"]["z"] == pytest.approx(-1.0, abs=1e-4)
+        apple = ev.get_object("Apple|+00.10|+00.90|+01.50")
+        assert apple is not None
+        assert apple["position"]["x"] == pytest.approx(0.1, abs=0.02)
+        assert apple["position"]["z"] == pytest.approx(1.5, abs=0.02)
+        assert len(ev.objects_by_type("Stool")) == 1
+
+
+def test_fbx_mesh_extraction_and_metadata_mesh(tmp_path):
+    """Verify pure-Python FBX->OBJ extraction (if /tmp/ai2thor exists) and OBJ mesh loading in metadata_importer."""
+    import json
+    from pathlib import Path
+    from mujoco_ai2thor.fbx_mesh import export_fbx_to_unit_obj
+    from mujoco_ai2thor.metadata_importer import parse_metadata_json
+
+    # Create a tiny synthetic unit cube OBJ to test mesh_map loading in parse_metadata_json
+    obj_path = tmp_path / "Apple.obj"
+    obj_path.write_text(
+        "v -0.5 -0.5 -0.5\nv 0.5 -0.5 -0.5\nv 0.5 0.5 -0.5\nv -0.5 0.5 -0.5\n"
+        "v -0.5 -0.5 0.5\nv 0.5 -0.5 0.5\nv 0.5 0.5 0.5\nv -0.5 0.5 0.5\n"
+        "f 1 2 3\nf 1 3 4\nf 5 6 7\nf 5 7 8\nf 1 2 6\nf 1 6 5\n",
+        encoding="utf-8",
+    )
+    meta_file = tmp_path / "sample.json"
+    meta_file.write_text(
+        json.dumps(
+            {
+                "sceneName": "FloorPlan1",
+                "objects": [
+                    {
+                        "objectId": "Apple|+00.00|+00.50|+00.00",
+                        "objectType": "Apple",
+                        "position": {"x": 0.0, "y": 0.5, "z": 0.0},
+                        "axisAlignedBoundingBox": {"center": {"x": 0.0, "y": 0.5, "z": 0.0}, "size": {"x": 0.11, "y": 0.11, "z": 0.11}},
+                        "pickupable": True,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    spec = parse_metadata_json(meta_file, mesh_map={"Apple": obj_path})
+    assert 'type="mesh"' in spec.xml
+    assert "mesh_apple_1" in spec.xml
+
+    # Also test real Kaydara FBX extraction if /tmp/ai2thor is present
+    sample_fbx = Path("/tmp/ai2thor/unity/Assets/Resources/Kitchen Objects/CoffeeMachine/Models/coffee_machines_grp.fbx")
+    if sample_fbx.exists():
+        out_obj = tmp_path / "CoffeeMachine.obj"
+        assert export_fbx_to_unit_obj(sample_fbx, out_obj) is True
+        assert out_obj.exists() and out_obj.stat().st_size > 100

@@ -440,15 +440,27 @@ class Controller:
         return True
 
     def _apply_toggle_light(self, spec: ObjectSpec, state: bool) -> None:
-        if not spec.light_name:
-            return
-        lid = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_LIGHT, spec.light_name)
-        if lid >= 0:
-            self._model.light_active[lid] = 1 if state else 0
-            if state:
-                self._model.light_diffuse[lid] = np.array([0.95, 0.90, 0.70], dtype=np.float32)
-            else:
-                self._model.light_diffuse[lid] = np.array([0.0, 0.0, 0.0], dtype=np.float32)
+        if spec.light_name:
+            lid = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_LIGHT, spec.light_name)
+            if lid >= 0:
+                self._model.light_active[lid] = 1 if state else 0
+                if state:
+                    self._model.light_diffuse[lid] = np.array([0.95, 0.90, 0.70], dtype=np.float32)
+                else:
+                    self._model.light_diffuse[lid] = np.array([0.0, 0.0, 0.0], dtype=np.float32)
+        # Toggle visual FX geoms (multi-jet gas burner flames, microwave glow, faucet water stream)
+        for gn in spec.geom_names:
+            if gn.endswith("_toggle_fx") or "_toggle_fx_" in gn:
+                gid = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_GEOM, gn)
+                if gid >= 0:
+                    self._model.geom_rgba[gid, 3] = 0.92 if state else 0.0
+        # Rotate StoveKnob joint when toggled ON/OFF
+        if spec.object_type == "StoveKnob" and spec.joint_name:
+            jnt_id = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_JOINT, spec.joint_name)
+            if jnt_id >= 0:
+                qpos_adr = int(self._model.jnt_qposadr[jnt_id])
+                self._data.qpos[qpos_adr] = 1.25 if state else 0.0
+                mujoco.mj_forward(self._model, self._data)
 
     def reset(self, scene: Optional[str] = None) -> Event:
         """Reset the simulator to the current or a new scene."""
@@ -743,7 +755,31 @@ class Controller:
                 closed_val, open_val = spec.open_range
                 self._data.qpos[qpos_adr] = closed_val + openness * (open_val - closed_val)
                 mujoco.mj_forward(self._model, self._data)
+        # Reveal articulated door/drawer/interior geoms while open (hidden at 0 to avoid z-fighting with FBX)
+        for gn in spec.geom_names:
+            if gn.endswith(("_door_geom", "_door_handle")) or "_open_fx" in gn:
+                gid = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_GEOM, gn)
+                if gid >= 0:
+                    if "_open_fx" in gn:
+                        self._model.geom_rgba[gid, 3] = 0.90 if openness > 0.05 else 0.0
+                    else:
+                        self._model.geom_rgba[gid, 3] = 1.0 if openness > 0.02 else 0.0
+        # Make outer closed Fridge shell translucent while open so interior shelves & Egg are clearly visible
+        if spec.object_type == "Fridge" and spec.geom_names:
+            main_gid = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_GEOM, spec.geom_names[0])
+            if main_gid >= 0:
+                self._model.geom_rgba[main_gid, 3] = 0.20 if openness > 0.05 else 1.0
         self._openness_states[spec.object_id] = openness
+        # Make static architectural CabinetMat translucent while any Cabinet is open so items inside (WineBottle/Cup/Plate) are visible
+        if spec.object_type == "Cabinet":
+            any_cab_open = any(
+                self._openness_states.get(oid, 0.0) > 0.05
+                for oid, s in self._scene_spec.objects.items()
+                if s.object_type == "Cabinet"
+            )
+            mid = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_MATERIAL, "mat_CabinetMat")
+            if mid >= 0:
+                self._model.mat_rgba[mid, 3] = 0.25 if any_cab_open else 1.0
         return True, ""
 
     def _act_toggle(self, action_name: str, params: Dict[str, Any]) -> Tuple[bool, str]:

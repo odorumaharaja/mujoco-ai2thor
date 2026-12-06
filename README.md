@@ -23,9 +23,13 @@ No Unity binary, X11 display server, or IPC bridge is required — everything ru
   - With `agentCount > 1`, all `N` color-coded robots (Blue, Orange, Green, Purple) are simulated and rendered simultaneously in the scene
 - **Multi-Agent, SMART-LLM & LaMMA-P Compatible (`agentCount > 1`)**:
   - Supports multi-robot task planning frameworks such as **[SMART-LLM](https://github.com/SMARTlab-IU/SMART-LLM)** and **[LaMMA-P](https://github.com/tasl-lab/LaMMA-P)** (`agentCount`, `agentId`, `event.events`, `TeleportFull`, `GetReachablePositions`, `axisAlignedBoundingBox`, `parentReceptacles`, `receptacleObjectIds`, `AddThirdPartyCamera`, and object state actions)
+- **Real AI2-THOR 3D FBX Meshes, UV Textures & Unity Scene Importer**:
+  - Pure-Python Kaydara Binary FBX extractor (`fbx_mesh.py`) extracts room architecture (`FloorPlan*_physics.fbx`, with Unity left-handed X-flip & winding correction) and 60+ object `.obj` meshes with UV (`vt`) coordinates and AI2-THOR Albedo textures (`Lettuce`, `Bread`, `Tomato`, `Apple`, `Potato`, `Book`, wood floor, marble countertop, white wall tiles, etc.)
+  - Supports both **Method 1** (direct Unity YAML `.unity`/`.prefab`/`.meta` parsing via `unity_importer.py`) and **Method 2** (dumped AI2-THOR runtime `metadata` JSON via `metadata_importer.py`)
+  - Interactive visual state animations on imported scenes: articulated `Fridge` / `Cabinet` / `Microwave` doors & `Drawer` slides (with translucent interiors revealing enclosed `Egg`, `WineBottle`, `Cup`, `Plate`), rotating `StoveKnob` with 12-jet blue/orange gas burner flame rings, warm `Microwave` glow, and nozzle-aligned `Faucet` water stream
 - **Fast Training & MP4 Video Recording**:
   - Zero-IPC in-process execution and `renderImage=False` mode for fast metadata/physics-only stepping
-  - Smooth physics-step video recording (`controller.start_recording()` / `controller.stop_recording("out.mp4")`)
+  - Smooth physics-step MP4 video recording (`controller.start_recording()` / `controller.stop_recording("out.mp4")`), including moving 1st-person robot walkthroughs (`fpv_walkthrough.mp4`), split-screen `[FPV | 3PV]` (`walkthrough.mp4`), and interactive state-change showcases (`state_changes.mp4`)
 
 ## Installation
 
@@ -83,6 +87,15 @@ with Controller(
   ```bash
   PYTHONPATH=. .venv/bin/python examples/multi_agent_scenario.py
   ```
+- **Convert & Visualize AI2-THOR Assets (Unity YAML + FBX 3D Meshes + UV Textures / Metadata JSON)**:
+  ```bash
+  # Method 1: Convert allenai/ai2thor Unity scenes + FBX architecture/object meshes + UV textures
+  PYTHONPATH=. .venv/bin/python examples/convert_and_visualize.py --unity-dir /path/to/ai2thor/unity/Assets --scenes FloorPlan1
+
+  # Method 2: Convert dumped AI2-THOR metadata JSONs (or --sample-meta for a quick demo)
+  PYTHONPATH=. .venv/bin/python examples/convert_and_visualize.py --json-dir thor_metadata --assets-dir /path/to/ai2thor/unity/Assets
+  ```
+  Outputs RGB/Depth/Seg/3PV snapshots, `overview.png`, moving robot 1st-person video (`fpv_walkthrough.mp4`), combined `[FPV | 3PV]` video (`walkthrough.mp4`), and interactive appliance state-change showcase (`state_changes.mp4` covering `Fridge`, `Microwave`, `Cabinet`, `StoveKnob`, and `Faucet`). You can also load `.unity` or `.json` files directly via `Controller(scene="/path/to/FloorPlan1_physics.unity")`.
 
 ## Supported Actions
 

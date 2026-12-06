@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 import random
 import re
 from typing import Dict, List, Optional, Tuple
@@ -631,6 +632,11 @@ def list_scenes() -> List[str]:
     return ithor_scenes()
 
 
+def _to_pretty_xml(root: ET.Element) -> str:
+    ET.indent(root, space="  ")
+    return ET.tostring(root, encoding="unicode") + "\n"
+
+
 def build_scene(scene: str, agent_count: int = 1) -> SceneSpec:
     """Build a SceneSpec from any of the 120 iTHOR FloorPlan names or an MJCF XML path."""
     m = _FLOORPLAN_RE.match(scene)
@@ -646,12 +652,36 @@ def build_scene(scene: str, agent_count: int = 1) -> SceneSpec:
             return _build_bathroom(num, agent_count=agent_count)
         raise ValueError(f"Unknown FloorPlan number: {scene}. Valid ranges: 1-30, 201-230, 301-330, 401-430.")
 
+    if scene.endswith(".unity"):
+        from mujoco_ai2thor.unity_importer import parse_unity_scene
+
+        scene_p = Path(scene)
+        assets_dir = next((p for p in scene_p.parents if p.name == "Assets"), None)
+        return parse_unity_scene(scene_p, assets_dir=assets_dir)
+
+    if scene.endswith(".json"):
+        from mujoco_ai2thor.metadata_importer import parse_metadata_json
+
+        return parse_metadata_json(Path(scene))
+
     with open(scene, "r", encoding="utf-8") as f:
         xml = f.read()
+    start_pos = (0.0, 0.0, 0.0)
+    try:
+        root = ET.fromstring(xml)
+        wb = root.find("worldbody")
+        if wb is not None:
+            for b in wb.findall("body"):
+                if b.get("name") == "robot_base" and b.get("pos"):
+                    px, py, pz = [float(v) for v in b.get("pos", "0 0 0").split()]
+                    start_pos = (px, py, pz)
+                    break
+    except ET.ParseError:
+        pass
     return SceneSpec(
         scene_name=scene,
         room_bounds=(-5.0, 5.0, -5.0, 5.0),
-        agent_start_pos=(0.0, 0.0, 0.0),
+        agent_start_pos=start_pos,
         agent_start_yaw=0.0,
         agent_start_horizon=0.0,
         objects={},

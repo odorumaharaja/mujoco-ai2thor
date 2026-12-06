@@ -91,6 +91,9 @@ ASSET_CATALOG: Dict[str, AssetTemplate] = {
     "Sofa": AssetTemplate("Sofa", "sofa", (1.0, 0.45, 0.25), "0.32 0.42 0.56 1", 40.0, ("Fabric",), receptacle=True),
     "ArmChair": AssetTemplate("ArmChair", "sofa", (0.42, 0.42, 0.25), "0.45 0.35 0.30 1", 18.0, ("Fabric",), receptacle=True),
     "Chair": AssetTemplate("Chair", "chair", (0.22, 0.22, 0.23), "0.55 0.38 0.22 1", 5.0, ("Wood",), moveable=True, receptacle=True),
+    "Stool": AssetTemplate("Stool", "stool", (0.18, 0.18, 0.30), "0.18 0.18 0.20 1", 4.0, ("Wood", "Metal"), moveable=True, receptacle=True),
+    "Dishwasher": AssetTemplate("Dishwasher", "box", (0.30, 0.30, 0.42), "0.82 0.84 0.86 1", 40.0, ("Metal",), openable=True, receptacle=True),
+    "Door": AssetTemplate("Door", "door", (0.45, 0.04, 1.05), "0.35 0.22 0.14 1", 25.0, ("Wood",), openable=True),
     "Bed": AssetTemplate("Bed", "bed", (0.75, 0.95, 0.25), "0.82 0.82 0.88 1", 50.0, ("Fabric", "Wood"), receptacle=True, dirtyable=True),
     "HousePlant": AssetTemplate("HousePlant", "plant", (0.14, 0.14, 0.25), "0.20 0.58 0.24 1", 3.0, ("Plastic",), moveable=True),
     "FloorLamp": AssetTemplate("FloorLamp", "lamp", (0.14, 0.14, 0.75), "0.90 0.82 0.55 1", 4.0, ("Metal",), toggleable=True),
@@ -102,6 +105,10 @@ ASSET_CATALOG: Dict[str, AssetTemplate] = {
     "Sink": AssetTemplate("Sink", "box", (0.30, 0.24, 0.08), "0.88 0.90 0.92 1", 10.0, ("Ceramic",), receptacle=True, toggleable=True),
     "Toilet": AssetTemplate("Toilet", "toilet", (0.22, 0.28, 0.22), "0.95 0.95 0.96 1", 25.0, ("Ceramic",), openable=True, receptacle=True),
     "Bathtub": AssetTemplate("Bathtub", "box", (0.42, 0.80, 0.25), "0.94 0.95 0.96 1", 45.0, ("Ceramic",), receptacle=True),
+    "Cabinet": AssetTemplate("Cabinet", "box", (0.35, 0.30, 0.38), "0.80 0.80 0.78 1", 15.0, ("Wood",), openable=True, receptacle=True),
+    "Drawer": AssetTemplate("Drawer", "box", (0.32, 0.25, 0.12), "0.75 0.75 0.72 1", 5.0, ("Wood",), openable=True, receptacle=True),
+    "Fridge": AssetTemplate("Fridge", "fridge", (0.40, 0.40, 0.90), "0.88 0.90 0.92 1", 80.0, ("Metal",), openable=True, receptacle=True),
+    "Window": AssetTemplate("Window", "box", (0.50, 0.04, 0.55), "0.75 0.88 0.95 1", 10.0, ("Glass",)),
     # --- Additional Canonical iTHOR Fixtures, Appliances & Utensils ---
     "SinkBasin": AssetTemplate("SinkBasin", "box", (0.26, 0.20, 0.05), "0.80 0.84 0.88 1", 8.0, ("Ceramic",), receptacle=True, can_fill_with_liquid=True),
     "Faucet": AssetTemplate("Faucet", "cylinder", (0.025, 0.025, 0.12), "0.75 0.78 0.82 1", 1.0, ("Metal",), toggleable=True),
@@ -112,6 +119,9 @@ ASSET_CATALOG: Dict[str, AssetTemplate] = {
     "Spatula": AssetTemplate("Spatula", "utensil", (0.03, 0.13, 0.008), "0.22 0.22 0.25 1", 0.12, ("Metal", "Plastic"), pickupable=True),
     "Ladle": AssetTemplate("Ladle", "utensil", (0.035, 0.13, 0.015), "0.75 0.78 0.80 1", 0.14, ("Metal",), pickupable=True),
     "DishSponge": AssetTemplate("DishSponge", "box", (0.045, 0.03, 0.015), "0.92 0.82 0.18 1", 0.05, ("Sponge",), pickupable=True, dirtyable=True),
+    "PaperTowelRoll": AssetTemplate("PaperTowelRoll", "cylinder", (0.06, 0.06, 0.13), "0.96 0.96 0.95 1", 0.22, ("Paper",), pickupable=True),
+    "ShelvingUnit": AssetTemplate("ShelvingUnit", "box", (0.45, 0.20, 0.75), "0.55 0.38 0.22 1", 18.0, ("Wood",), receptacle=True),
+    "Stove": AssetTemplate("Stove", "stove", (0.40, 0.36, 0.45), "0.78 0.80 0.82 1", 55.0, ("Metal",), receptacle=True),
     "CreditCard": AssetTemplate("CreditCard", "box", (0.042, 0.027, 0.002), "0.18 0.45 0.78 1", 0.01, ("Plastic",), pickupable=True),
     "Watch": AssetTemplate("Watch", "cylinder", (0.02, 0.02, 0.008), "0.35 0.35 0.38 1", 0.06, ("Metal",), pickupable=True),
     "TissueBox": AssetTemplate("TissueBox", "box", (0.11, 0.06, 0.05), "0.90 0.92 0.95 1", 0.25, ("Cardboard", "Paper"), pickupable=True),
@@ -135,13 +145,14 @@ def build_asset_geoms(
     body_name: str,
     pos: Tuple[float, float, float],
     freejoint: bool = False,
+    half_size_override: Optional[Tuple[float, float, float]] = None,
 ) -> Tuple[ET.Element, List[str]]:
     """Create a multi-geom MuJoCo body for an AssetTemplate and return (body_el, geom_names)."""
     body = ET.SubElement(worldbody, "body", name=body_name, pos=f"{pos[0]:.4f} {pos[1]:.4f} {pos[2]:.4f}")
     if freejoint:
         ET.SubElement(body, "freejoint", name=f"{body_name}_fj")
 
-    hx, hy, hz = template.half_size
+    hx, hy, hz = half_size_override if half_size_override is not None else template.half_size
     geom_names: List[str] = []
 
     def add_geom(suffix: str, gtype: str, size: str, rgba: str, gpos: Optional[str] = None, mass_val: Optional[float] = None) -> None:
@@ -180,8 +191,34 @@ def build_asset_geoms(
         add_geom("geom", "box", f"{hx:.4f} {hy:.4f} {hz:.4f}", template.rgba)
         add_geom("headboard", "box", f"{hx:.4f} 0.05 {hz * 1.4:.4f}", "0.45 0.30 0.18 1", gpos=f"0 {hy - 0.05:.4f} {hz * 1.2:.4f}")
     elif shape == "chair":
-        add_geom("geom", "box", f"{hx:.4f} {hy:.4f} {hz:.4f}", template.rgba)
-        add_geom("back", "box", f"{hx:.4f} 0.03 {hz * 1.1:.4f}", template.rgba, gpos=f"0 {hy - 0.03:.4f} {hz * 1.2:.4f}")
+        add_geom("geom", "box", f"{hx:.4f} {hy:.4f} {hz * 0.15:.4f}", template.rgba, gpos=f"0 0 {hz * 0.1:.4f}")
+        add_geom("back", "box", f"{hx:.4f} 0.03 {hz * 0.55:.4f}", template.rgba, gpos=f"0 {hy - 0.03:.4f} {hz * 0.75:.4f}")
+        for lx in (-hx * 0.8, hx * 0.8):
+            for ly in (-hy * 0.8, hy * 0.8):
+                add_geom(f"leg_{lx:+.1f}_{ly:+.1f}", "cylinder", f"0.02 {hz * 0.5:.4f}", "0.18 0.18 0.20 1", gpos=f"{lx:.4f} {ly:.4f} {-hz * 0.45:.4f}")
+    elif shape == "stool":
+        seat_z = hz * 0.78
+        add_geom("geom", "box", f"{hx:.4f} {hy:.4f} 0.025", template.rgba, gpos=f"0 0 {seat_z:.4f}")
+        leg_h = hz * 0.88
+        for idx_l, (lx, ly) in enumerate(((-hx * 0.78, -hy * 0.78), (hx * 0.78, -hy * 0.78), (-hx * 0.78, hy * 0.78), (hx * 0.78, hy * 0.78))):
+            add_geom(f"leg_{idx_l}", "box", f"0.018 0.018 {leg_h:.4f}", "0.15 0.15 0.17 1", gpos=f"{lx:.4f} {ly:.4f} {-hz * 0.10:.4f}")
+    elif shape == "table":
+        add_geom("geom", "box", f"{hx:.4f} {hy:.4f} 0.025", template.rgba, gpos=f"0 0 {hz - 0.025:.4f}")
+        leg_h = max(0.05, hz - 0.025)
+        for idx_l, (lx, ly) in enumerate(((-hx * 0.85, -hy * 0.85), (hx * 0.85, -hy * 0.85), (-hx * 0.85, hy * 0.85), (hx * 0.85, hy * 0.85))):
+            add_geom(f"leg_{idx_l}", "box", f"0.025 0.025 {leg_h:.4f}", template.rgba, gpos=f"{lx:.4f} {ly:.4f} {-0.025:.4f}")
+    elif shape == "door":
+        add_geom("geom", "box", f"{hx:.4f} {hy:.4f} {hz:.4f}", "0.35 0.22 0.14 1")
+        add_geom("frame_l", "box", f"0.03 {hy * 1.4:.4f} {hz:.4f}", "0.20 0.20 0.22 1", gpos=f"{-hx:.4f} 0 0")
+        add_geom("frame_r", "box", f"0.03 {hy * 1.4:.4f} {hz:.4f}", "0.20 0.20 0.22 1", gpos=f"{hx:.4f} 0 0")
+        add_geom("handle", "sphere", "0.025", "0.82 0.70 0.32 1", gpos=f"{hx * 0.78:.4f} {-hy - 0.02:.4f} -0.05")
+    elif shape == "fridge":
+        add_geom("geom", "box", f"{hx:.4f} {hy:.4f} {hz:.4f}", "0.88 0.90 0.92 1")
+        add_geom("handle_top", "box", "0.015 0.02 0.18", "0.65 0.68 0.72 1", gpos=f"{-hx * 0.65:.4f} {-hy - 0.015:.4f} {hz * 0.45:.4f}")
+        add_geom("handle_bot", "box", "0.015 0.02 0.22", "0.65 0.68 0.72 1", gpos=f"{-hx * 0.65:.4f} {-hy - 0.015:.4f} {-hz * 0.15:.4f}")
+    elif shape == "stove":
+        add_geom("geom", "box", f"{hx:.4f} {hy:.4f} {hz:.4f}", "0.78 0.80 0.82 1")
+        add_geom("oven_glass", "box", f"{hx * 0.75:.4f} 0.01 {hz * 0.45:.4f}", "0.18 0.20 0.22 1", gpos=f"0 {-hy - 0.005:.4f} {-hz * 0.1:.4f}")
     elif shape == "tv":
         add_geom("geom", "box", f"{hx:.4f} {hy:.4f} {hz:.4f}", template.rgba)
         add_geom("stand", "box", f"{hx * 0.35:.4f} 0.08 0.03", "0.20 0.20 0.22 1", gpos=f"0 0 {-hz - 0.03:.4f}")
