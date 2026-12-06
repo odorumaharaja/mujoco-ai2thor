@@ -37,10 +37,15 @@ def render_floors(scenes: List[str], out_dir: Path, width: int = 480, height: in
             scene_dir.mkdir(parents=True, exist_ok=True)
 
             Image.fromarray(ev.frame).save(scene_dir / "rgb.png")
+            panels = [ev.frame]
             if ev.depth_frame is not None:
-                Image.fromarray(_depth_to_uint8(ev.depth_frame)).save(scene_dir / "depth.png")
+                depth_u8 = _depth_to_uint8(ev.depth_frame)
+                Image.fromarray(depth_u8).save(scene_dir / "depth.png")
+                panels.append(np.stack([depth_u8] * 3, axis=-1))
             if ev.instance_segmentation_frame is not None:
                 Image.fromarray(ev.instance_segmentation_frame).save(scene_dir / "segmentation.png")
+                panels.append(ev.instance_segmentation_frame)
+            Image.fromarray(np.concatenate(panels, axis=1)).save(scene_dir / "overview.png")
 
             obj_types = sorted({obj["objectType"] for obj in ev.metadata["objects"]})
             info = {
@@ -61,6 +66,12 @@ def render_floors(scenes: List[str], out_dir: Path, width: int = 480, height: in
 def main() -> None:
     parser = argparse.ArgumentParser(description="Render sample outputs for iTHOR FloorPlans in MuJoCo.")
     parser.add_argument(
+        "--scenes",
+        nargs="+",
+        default=None,
+        help="Specific FloorPlan names to render (e.g. --scenes FloorPlan5 FloorPlan205).",
+    )
+    parser.add_argument(
         "--all",
         action="store_true",
         help="Render all 120 FloorPlans (default: 4 representative floors: FloorPlan1, 201, 301, 401).",
@@ -70,7 +81,12 @@ def main() -> None:
     parser.add_argument("--height", type=int, default=360)
     args = parser.parse_args()
 
-    scenes = ithor_scenes() if args.all else ["FloorPlan1", "FloorPlan201", "FloorPlan301", "FloorPlan401"]
+    if args.scenes:
+        scenes = args.scenes
+    elif args.all:
+        scenes = ithor_scenes()
+    else:
+        scenes = ["FloorPlan1", "FloorPlan201", "FloorPlan301", "FloorPlan401"]
     render_floors(scenes, args.out, width=args.width, height=args.height)
 
 

@@ -8,19 +8,20 @@
 mujoco-ai2thor/
 ├── mujoco_ai2thor/
 │   ├── __init__.py       # Auto-configures MUJOCO_GL=egl on headless Linux; exports public API
-│   ├── controller.py     # AI2-THOR Controller, action dispatch, collision, physics & rendering
+│   ├── controller.py     # AI2-THOR Controller, action dispatch, preconditions, slicing & rendering
 │   ├── event.py          # Event container (frame, depth_frame, segmentation, third-party, metadata)
-│   ├── scenes.py         # All 120 iTHOR FloorPlans + robot MJCF builder + custom XML loader
-│   ├── assets.py         # 60+ 3D AssetTemplates with multi-geom MuJoCo bodies & semantic props
+│   ├── scenes.py         # All 120 iTHOR FloorPlans + multi-robot MJCF builder + custom XML loader
+│   ├── assets.py         # 75+ 3D AssetTemplates (incl. *Sliced/EggCracked) & semantic properties
 │   ├── utils.py          # Y-up (AI2-THOR) <-> Z-up (MuJoCo) coordinate & camera transforms
 │   └── video.py          # MP4/GIF/WebP recording and side-by-side frame composition
 ├── examples/
-│   ├── demo.py               # Basic navigation & object manipulation
-│   ├── render_all_floors.py  # Sample RGB/Depth/Seg renderer across floor categories or all 120
-│   ├── robot_demo.py         # Mobile manipulator robot (FPV + 3PV)
-│   └── robot_video.py        # Smooth physics-step MP4 video recording
+│   ├── demo.py                 # Basic navigation & object manipulation
+│   ├── render_all_floors.py    # Sample RGB/Depth/Seg/overview renderer (--scenes / --all)
+│   ├── robot_demo.py           # Mobile manipulator robot (FPV + 3PV)
+│   ├── robot_video.py          # Smooth physics-step MP4 video recording
+│   └── multi_agent_scenario.py # 2-robot SMART-LLM / LaMMA-P scenario + MP4 output
 ├── tests/
-│   └── test_controller.py    # 15 pytest tests covering all scenes, actions, robot & video
+│   └── test_controller.py      # 20 pytest tests covering 120 scenes, preconditions, multi-robot & video
 ├── docs/
 │   └── architecture.md       # This document
 ├── pyproject.toml
@@ -59,26 +60,32 @@ Conversion helpers live in `mujoco_ai2thor/utils.py` (`ai2thor_to_mujoco_pos`, `
 
 ## 4. Scene & Asset Pipeline
 
-- **`assets.py`**: Defines `AssetTemplate` entries for 60+ AI2-THOR object types (`salientMaterials`, `pickupable`, `openable`, `toggleable`, `receptacle`, `sliceable`, `cookable`, `breakable`, `dirtyable`, `canFillWithLiquid`, `moveable`, `mass`). `build_asset_geoms()` constructs multi-geom MJCF bodies (e.g., `Apple` with stem, `Mug` with handle, `Laptop` with screen, `Sofa`/`Bed`/`Chair` with backrests, `Lamp` with pole/shade).
+- **`assets.py`**: Defines `AssetTemplate` entries for 75+ AI2-THOR object types (including derived `*Sliced` and `EggCracked` types) with `salientMaterials`, `pickupable`, `openable`, `toggleable`, `receptacle`, `sliceable`, `cookable`, `breakable`, `dirtyable`, `canFillWithLiquid`, `moveable`, and `mass`. `build_asset_geoms()` constructs multi-geom MJCF bodies (e.g., `Apple` with stem, `Mug` with handle, `Laptop` with screen, `Sofa`/`Bed`/`Chair` with backrests, `Lamp` with pole/shade).
 - **`scenes.py`**:
   - Canonical layouts for `FloorPlan1` (Kitchen), `FloorPlan201` (Living Room), `FloorPlan301` (Bedroom), and `FloorPlan401` (Bathroom).
-  - Deterministic seeded procedural generation for `FloorPlan2`–`30`, `202`–`230`, `302`–`330`, and `402`–`430` (120 total scenes).
+  - Deterministic seeded procedural generation for `FloorPlan2`–`30`, `202`–`230`, `302`–`330`, and `402`–`430` (120 total scenes), with every scene containing the full canonical iTHOR object set for its room category.
+  - Generates `agent_count` color-coded mobile manipulator bodies (`robot_base`, `robot_base_1`, ...) for simultaneous multi-robot simulation.
   - Supports loading any external MuJoCo MJCF `.xml` path directly via `Controller(scene="path/to/model.xml")`.
 
-## 5. Collision & Physics
+## 5. Collision, Physics & AI2-THOR Preconditions
 
-- **Agent Navigation**: `MoveAhead`, `MoveBack`, `MoveLeft`, `MoveRight`, and `Teleport` sub-step along the movement vector and cast 8-direction horizontal rays (`mujoco.mj_ray`) at three heights (`0.25m`, `0.55m`, `0.85m`) against static/world geoms (excluding robot self-geoms in group `1`) and room bounds.
-- **Object Dynamics**: Pickupable objects use MuJoCo `<freejoint/>`. When picked up, their pose is synced to the agent hand offset (or `robot_ee_site` in `agentMode="arm"`). On `PutObject`, `DropHandObject`, or `ThrowObject`, they are released into MuJoCo gravity and collision physics.
-- **Articulated Joints**: `Fridge` and `Cabinet` doors use `hinge` joints; `Drawer` uses a `slide` joint. `OpenObject` / `CloseObject` actuate these joints across `open_range`.
+- **Agent Navigation**: `MoveAhead`, `MoveBack`, `MoveLeft`, `MoveRight`, and `Teleport`/`TeleportFull` sub-step along the movement vector and cast 8-direction horizontal rays (`mujoco.mj_ray`) at three heights (`0.25m`, `0.55m`, `0.85m`) against static/world geoms (excluding robot self-geoms in group `1`) and room bounds.
+- **Object Dynamics**: Pickupable objects use MuJoCo `<freejoint/>`. When picked up, their pose is synced to the agent hand offset (or `robot_ee_site` / `robot_ee_site_i` in `agentMode="arm"`). On `PutObject`, `DropHandObject`, or `ThrowObject`, they are released into MuJoCo gravity and collision physics.
+- **Articulated Joints & Containment**: `Fridge` and `Cabinet` doors use `hinge` joints; `Drawer` uses a `slide` joint. `OpenObject` / `CloseObject` actuate these joints across `open_range`. `PickupObject` and `PutObject` enforce that `openable` receptacles must be open (`isOpen=True`) unless `forceAction=True`.
+- **Action Preconditions & Object Splitting** (overridable via `forceAction=True`):
+  - `SliceObject`: Requires holding `Knife` or `ButterKnife`; hides the original body and dynamically recompiles the MJCF model (preserving all joint/mocap states) to spawn 2 physical `<freejoint/>` `<Type>Sliced` / `EggCracked` pieces.
+  - `CookObject`: Requires an active (`isToggled=True`) `StoveBurner`, `Microwave`, or `Toaster` within `1.0m`.
+  - `CleanObject`: Requires an active `Faucet`/`Sink` nearby or holding a `DishSponge`/`Cloth`.
+  - `FillObjectWithLiquid`: Requires an active `Faucet`/`Sink` nearby.
 
-## 6. Embodied Robot (`agentMode="arm"`)
+## 6. Embodied Robots (`agentMode="arm"`)
 
-In `agentMode="arm"`, the scene activates the `robot_base` mobile manipulator:
-- **Joints & Actuators**: `arm_lift_joint` (slide Z), `arm_shoulder_joint` (hinge Z), `arm_elbow_joint` (hinge Z), `gripper_l_joint`, and `gripper_r_joint`, all driven by MuJoCo `<position>` actuators (`data.ctrl`).
+In `agentMode="arm"`, the scene activates all `agentCount` mobile manipulators (`robot_base`, `robot_base_1`, ...):
+- **Joints & Actuators**: Each robot has `arm_lift_joint` (slide Z), `arm_shoulder_joint` (hinge Z), `arm_elbow_joint` (hinge Z), `gripper_l_joint`, and `gripper_r_joint`, driven by MuJoCo `<position>` actuators (`data.ctrl`).
 - **Control Actions**:
-  - `SetRobotJoints(lift=..., shoulder=..., elbow=..., gripper=...)`: Direct joint-space position control.
-  - `MoveArm(position={"x": ..., "y": ..., "z": ...})`: Analytic 2-link planar inverse kinematics + lift height.
-- **Third-Party Camera**: `AddThirdPartyCamera` positions `third_party_cam_body`, populating `event.third_party_camera_frames`.
+  - `SetRobotJoints(lift=..., shoulder=..., elbow=..., gripper=..., agentId=...)`: Direct joint-space position control for the specified robot.
+  - `MoveArm(position={"x": ..., "y": ..., "z": ...}, agentId=...)`: Analytic 2-link planar inverse kinematics + lift height.
+- **Third-Party Camera**: `AddThirdPartyCamera` positions `third_party_cam_body`, populating `event.third_party_camera_frames` with all `N` robots visible simultaneously.
 
 ## 7. Rendering & Video Recording
 

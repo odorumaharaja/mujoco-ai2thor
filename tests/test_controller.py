@@ -340,3 +340,120 @@ def test_lamma_p_receptacles_and_pddl_postconditions():
         assert ev.metadata["lastActionSuccess"] is True
         assert counter["objectId"] in ev.get_object(apple["objectId"])["parentReceptacles"]
         assert apple["objectId"] in ev.get_object(counter["objectId"])["receptacleObjectIds"]
+
+
+def test_canonical_ithor_objects_present_across_all_120_scenes():
+    kitchen_req = {
+        "CounterTop", "DiningTable", "Fridge", "Drawer", "Cabinet", "Microwave",
+        "Toaster", "CoffeeMachine", "Sink", "SinkBasin", "Faucet", "StoveBurner",
+        "LightSwitch", "GarbageCan", "Apple", "Tomato", "Knife", "ButterKnife",
+        "Pot", "Pan", "Mug", "Plate", "Bowl",
+    }
+    living_req = {
+        "Sofa", "ArmChair", "CoffeeTable", "SideTable", "TVStand", "Television",
+        "FloorLamp", "LightSwitch", "Book", "Laptop", "RemoteControl", "Pillow",
+    }
+    bedroom_req = {
+        "Bed", "Desk", "Dresser", "Chair", "DeskLamp", "Mirror", "LightSwitch",
+        "Pillow", "Book", "AlarmClock", "CellPhone", "Pen",
+    }
+    bathroom_req = {
+        "CounterTop", "Cabinet", "Sink", "SinkBasin", "Faucet", "Mirror",
+        "Toilet", "Bathtub", "LightSwitch", "SoapBottle", "ToiletPaper", "Towel",
+    }
+
+    for name in ithor_scenes(include_kitchens=True, include_living_rooms=False, include_bedrooms=False, include_bathrooms=False):
+        types = {s.object_type for s in build_scene(name).objects.values()}
+        assert kitchen_req.issubset(types), f"{name} missing {kitchen_req - types}"
+
+    for name in ithor_scenes(include_kitchens=False, include_living_rooms=True, include_bedrooms=False, include_bathrooms=False):
+        types = {s.object_type for s in build_scene(name).objects.values()}
+        assert living_req.issubset(types), f"{name} missing {living_req - types}"
+
+    for name in ithor_scenes(include_kitchens=False, include_living_rooms=False, include_bedrooms=True, include_bathrooms=False):
+        types = {s.object_type for s in build_scene(name).objects.values()}
+        assert bedroom_req.issubset(types), f"{name} missing {bedroom_req - types}"
+
+    for name in ithor_scenes(include_kitchens=False, include_living_rooms=False, include_bedrooms=False, include_bathrooms=True):
+        types = {s.object_type for s in build_scene(name).objects.values()}
+        assert bathroom_req.issubset(types), f"{name} missing {bathroom_req - types}"
+
+
+def test_ai2thor_preconditions_and_sliced_spawning():
+    """Verify strict AI2-THOR preconditions (without forceAction) and AppleSliced spawning."""
+    with Controller(scene="FloorPlan1", width=128, height=96) as c:
+        ev = c.last_event
+        apple = ev.objects_by_type("Apple")[0]
+        knife = ev.objects_by_type("Knife")[0]
+        mug = ev.objects_by_type("Mug")[0]
+        burner = ev.objects_by_type("StoveBurner")[0]
+        faucet = ev.objects_by_type("Faucet")[0]
+        fridge = ev.objects_by_type("Fridge")[0]
+
+        # 1. SliceObject fails without holding a Knife/ButterKnife
+        c.step("Teleport", position={"x": -0.7, "y": 0.9, "z": -0.55})
+        ev = c.step("SliceObject", objectId=apple["objectId"])
+        assert ev.metadata["lastActionSuccess"] is False
+
+        # Pick up Knife -> SliceObject succeeds and spawns AppleSliced pieces
+        ev = c.step("PickupObject", objectId=knife["objectId"])
+        assert ev.metadata["lastActionSuccess"] is True
+        ev = c.step("SliceObject", objectId=apple["objectId"])
+        assert ev.metadata["lastActionSuccess"] is True
+        slices = ev.objects_by_type("AppleSliced")
+        assert len(slices) == 2
+        assert ev.get_object(apple["objectId"])["isSliced"] is True
+        c.step("DropHandObject")
+
+        # Pick up one AppleSliced piece and place on StoveBurner
+        ev = c.step("PickupObject", objectId=slices[0]["objectId"])
+        assert ev.metadata["lastActionSuccess"] is True
+        c.step("Teleport", position={"x": 0.05, "y": 0.9, "z": 1.15})
+        ev = c.step("PutObject", objectId=burner["objectId"])
+        assert ev.metadata["lastActionSuccess"] is True
+
+        # 2. CookObject fails when StoveBurner is OFF, succeeds when ON
+        ev = c.step("CookObject", objectId=slices[0]["objectId"])
+        assert ev.metadata["lastActionSuccess"] is False
+        c.step("ToggleObjectOn", objectId=burner["objectId"])
+        ev = c.step("CookObject", objectId=slices[0]["objectId"])
+        assert ev.metadata["lastActionSuccess"] is True
+        assert ev.get_object(slices[0]["objectId"])["isCooked"] is True
+
+        # 3. CleanObject & FillObjectWithLiquid require active Faucet/Sink nearby (or sponge)
+        c.step("DirtyObject", objectId=mug["objectId"], forceAction=True)
+        c.step("Teleport", position={"x": -1.15, "y": 0.9, "z": 1.15})
+        ev = c.step("CleanObject", objectId=mug["objectId"], forceAction=False)
+        assert ev.metadata["lastActionSuccess"] is False
+        c.step("ToggleObjectOn", objectId=faucet["objectId"])
+        ev = c.step("CleanObject", objectId=mug["objectId"])
+        assert ev.metadata["lastActionSuccess"] is True
+        assert ev.get_object(mug["objectId"])["isDirty"] is False
+        ev = c.step("FillObjectWithLiquid", objectId=mug["objectId"], fillLiquid="water")
+        assert ev.metadata["lastActionSuccess"] is True
+        assert ev.get_object(mug["objectId"])["isFilledWithLiquid"] is True
+
+        # 4. Closed receptacle blocks PutObject until OpenObject is called
+        c.step("PickupObject", objectId=mug["objectId"])
+        c.step("Teleport", position={"x": 1.2, "y": 0.9, "z": 1.1})
+        ev = c.step("PutObject", objectId=fridge["objectId"])
+        assert ev.metadata["lastActionSuccess"] is False
+        c.step("OpenObject", objectId=fridge["objectId"])
+        ev = c.step("PutObject", objectId=fridge["objectId"])
+        assert ev.metadata["lastActionSuccess"] is True
+
+
+def test_multi_robot_bodies_rendered_simultaneously():
+    """Verify agentCount=2 with agentMode='arm' creates and positions 2 distinct robot bodies."""
+    with Controller(scene="FloorPlan1", agentCount=2, agentMode="arm", width=96, height=72) as c:
+        assert len(c._robot_mocap_ids) == 2
+        assert all(mid >= 0 for mid in c._robot_mocap_ids)
+        pos0 = c._data.mocap_pos[c._robot_mocap_ids[0]].copy()
+        pos1 = c._data.mocap_pos[c._robot_mocap_ids[1]].copy()
+        assert not np.allclose(pos0, pos1)
+        assert pos0[2] == pytest.approx(0.0)
+        assert pos1[2] == pytest.approx(0.0)
+
+        # Independent arm joint actuation for Robot 1
+        ev = c.step("SetRobotJoints", lift=0.25, shoulder=0.4, agentId=1)
+        assert ev.events[1].metadata["lastActionSuccess"] is True

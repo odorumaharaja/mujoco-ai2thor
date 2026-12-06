@@ -11,18 +11,16 @@ No Unity binary, X11 display server, or IPC bridge is required — everything ru
   - `controller.step("MoveAhead")` / `controller.step({"action": "PickupObject", "objectId": ...})`
   - `event.frame` (RGB), `event.cv2img` (BGR), `event.depth_frame` (metric depth in meters), `event.instance_segmentation_frame`, `event.instance_masks`, `event.instance_detections2D`, `event.third_party_camera_frames`
   - `event.metadata` (`agent`, `objects`, `lastAction`, `lastActionSuccess`, `errorMessage`, `actionReturn`)
-- **All 120 iTHOR FloorPlans**:
-  - `FloorPlan1`–`FloorPlan30` (30 Kitchens)
-  - `FloorPlan201`–`FloorPlan230` (30 Living Rooms)
-  - `FloorPlan301`–`FloorPlan330` (30 Bedrooms)
-  - `FloorPlan401`–`FloorPlan430` (30 Bathrooms)
+- **All 120 iTHOR FloorPlans with Canonical Object Sets**:
+  - `FloorPlan1`–`FloorPlan30` (30 Kitchens), `FloorPlan201`–`FloorPlan230` (30 Living Rooms), `FloorPlan301`–`FloorPlan330` (30 Bedrooms), `FloorPlan401`–`FloorPlan430` (30 Bathrooms)
+  - Every scene includes the canonical iTHOR fixtures, appliances, and interactive items for its room category (`CounterTop`, `SinkBasin`, `Faucet`, `StoveBurner`, `LightSwitch`, `Fridge`, `Microwave`, `Knife`, `ButterKnife`, `Pot`, `Pan`, etc.)
   - Filterable via `Controller.ithor_scenes(...)` or `ithor_scenes(...)`, plus support for loading custom MuJoCo MJCF `.xml` files
-- **60+ AI2-THOR 3D Assets & Object States**:
-  - Food, utensils, cookware, household items, furniture, and appliances (`Apple`, `Tomato`, `Bread`, `Knife`, `Pot`, `Pan`, `Mug`, `Laptop`, `Television`, `Fridge`, `Microwave`, `Toilet`, `Bed`, `Sofa`, etc.)
+- **75+ AI2-THOR 3D Assets, Preconditions & Object Splitting**:
   - Full MuJoCo physics: gravity, friction, collisions, articulated `hinge`/`slide` joints, and `freejoint` dynamics
-  - Object state actions: `SliceObject`, `CookObject`, `BreakObject`, `DirtyObject`, `CleanObject`, `FillObjectWithLiquid`, `EmptyLiquidFromObject`, `PushObject`, `PullObject`
-- **Embodied Mobile Manipulator Robot (`agentMode="arm"`)**:
+  - AI2-THOR-accurate preconditions (overridable with `forceAction=True`): `SliceObject` requires a `Knife`/`ButterKnife` and dynamically spawns physical `<Type>Sliced` / `EggCracked` sub-objects (`AppleSliced`, `BreadSliced`, etc.); `CookObject` requires an active `StoveBurner`/`Microwave`/`Toaster`; `CleanObject` requires an active `Faucet`/`Sink` or `DishSponge`/`Cloth`; `FillObjectWithLiquid` requires an active `Faucet`/`Sink`; and `PickupObject`/`PutObject` respect closed `openable` receptacles
+- **Embodied Mobile Manipulator Robots (`agentMode="arm"`)**:
   - Articulated mobile base, lift carriage, 2-DOF arm (`SetRobotJoints` / `MoveArm` with 2-link IK), parallel gripper, and third-party observer camera (`AddThirdPartyCamera`)
+  - With `agentCount > 1`, all `N` color-coded robots (Blue, Orange, Green, Purple) are simulated and rendered simultaneously in the scene
 - **Multi-Agent, SMART-LLM & LaMMA-P Compatible (`agentCount > 1`)**:
   - Supports multi-robot task planning frameworks such as **[SMART-LLM](https://github.com/SMARTlab-IU/SMART-LLM)** and **[LaMMA-P](https://github.com/tasl-lab/LaMMA-P)** (`agentCount`, `agentId`, `event.events`, `TeleportFull`, `GetReachablePositions`, `axisAlignedBoundingBox`, `parentReceptacles`, `receptacleObjectIds`, `AddThirdPartyCamera`, and object state actions)
 - **Fast Training & MP4 Video Recording**:
@@ -69,7 +67,7 @@ with Controller(
   ```bash
   PYTHONPATH=. .venv/bin/python examples/demo.py
   ```
-- **Sample Renders Across Floor Categories** (or `--all` for all 120 FloorPlans):
+- **Sample Renders Across Floor Categories** (`--scenes FloorPlan5 FloorPlan205` for specific floors, or `--all` for all 120 FloorPlans; saves RGB, Depth, Segmentation, and combined `overview.png`):
   ```bash
   PYTHONPATH=. .venv/bin/python examples/render_all_floors.py
   ```

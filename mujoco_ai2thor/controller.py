@@ -5,11 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Any, Dict, List, Optional, Tuple, Union
+import xml.etree.ElementTree as ET
 
 import mujoco
 import numpy as np
 
-from mujoco_ai2thor.assets import ASSET_CATALOG
+from mujoco_ai2thor.assets import ASSET_CATALOG, build_asset_geoms
 from mujoco_ai2thor.event import Event
 from mujoco_ai2thor.scenes import ObjectSpec, SceneSpec, build_scene, ithor_scenes
 from mujoco_ai2thor.video import combine_side_by_side, save_video
@@ -97,9 +98,9 @@ class Controller:
         self._geom_to_object_id: Dict[int, str] = {}
         self._object_colors: Dict[str, Tuple[int, int, int]] = {}
         self._mocap_cam_id: int = -1
-        self._robot_mocap_id: int = -1
+        self._robot_mocap_ids: List[int] = []
         self._tp_cam_mocap_id: int = -1
-        self._ee_site_id: int = -1
+        self._ee_site_ids: List[int] = []
         self._third_party_active: bool = False
         self._recording: bool = False
         self._record_stride: int = 5
@@ -141,7 +142,7 @@ class Controller:
             self._renderer = None
 
         self.scene_name = scene
-        self._scene_spec = build_scene(scene)
+        self._scene_spec = build_scene(scene, agent_count=self.agentCount)
         self._model = mujoco.MjModel.from_xml_string(self._scene_spec.xml)
         self._data = mujoco.MjData(self._model)
 
@@ -152,11 +153,17 @@ class Controller:
         cam_body_id = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_BODY, "agent_cam_body")
         self._mocap_cam_id = int(self._model.body_mocapid[cam_body_id]) if cam_body_id >= 0 else -1
 
-        robot_body_id = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_BODY, "robot_base")
-        self._robot_mocap_id = int(self._model.body_mocapid[robot_body_id]) if robot_body_id >= 0 else -1
+        self._robot_mocap_ids = []
+        self._ee_site_ids = []
+        for r_idx in range(self.agentCount):
+            bname = "robot_base" if r_idx == 0 else f"robot_base_{r_idx}"
+            sname = "robot_ee_site" if r_idx == 0 else f"robot_ee_site_{r_idx}"
+            rbid = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_BODY, bname)
+            self._robot_mocap_ids.append(int(self._model.body_mocapid[rbid]) if rbid >= 0 else -1)
+            self._ee_site_ids.append(mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_SITE, sname))
+
         tp_body_id = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_BODY, "third_party_cam_body")
         self._tp_cam_mocap_id = int(self._model.body_mocapid[tp_body_id]) if tp_body_id >= 0 else -1
-        self._ee_site_id = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_SITE, "robot_ee_site")
         self._third_party_active = False
 
         if self.renderImage or self.renderDepthImage or self.renderInstanceSegmentation:
@@ -295,18 +302,18 @@ class Controller:
             self._data.mocap_pos[self._mocap_cam_id] = pos
             self._data.mocap_quat[self._mocap_cam_id] = quat
 
-        if self._robot_mocap_id >= 0:
-            if self._is_robot_mode():
-                # Robot base sits on floor at (_agent_xy, 0), facing _agent_yaw
-                self._data.mocap_pos[self._robot_mocap_id] = np.array([self._agent_xy[0], self._agent_xy[1], 0.0], dtype=np.float64)
-                yaw_rad = math.radians(self._agent_yaw)
-                # MuJoCo robot local +Y is forward; rotate around Z by -yaw_rad
-                self._data.mocap_quat[self._robot_mocap_id] = np.array(
+        for idx, mocap_id in enumerate(self._robot_mocap_ids):
+            if mocap_id < 0:
+                continue
+            if self._is_robot_mode() and idx < len(self._agents):
+                ag = self._agents[idx]
+                self._data.mocap_pos[mocap_id] = np.array([ag.xy[0], ag.xy[1], 0.0], dtype=np.float64)
+                yaw_rad = math.radians(ag.yaw)
+                self._data.mocap_quat[mocap_id] = np.array(
                     [math.cos(-yaw_rad / 2.0), 0.0, 0.0, math.sin(-yaw_rad / 2.0)], dtype=np.float64
                 )
             else:
-                # Hide robot base below floor in default disembodied mode
-                self._data.mocap_pos[self._robot_mocap_id] = np.array([0.0, 0.0, -10.0], dtype=np.float64)
+                self._data.mocap_pos[mocap_id] = np.array([0.0, 0.0, -10.0], dtype=np.float64)
 
     def _sync_held_object(self) -> None:
         for idx, ag in enumerate(self._agents):
@@ -318,8 +325,9 @@ class Controller:
             qpos_adr, dof_adr = self._get_freejoint_addrs(spec.body_name)
             if qpos_adr < 0:
                 continue
-            if self._is_robot_mode() and idx == self._active_agent_id and self._ee_site_id >= 0:
-                target_pos = self._data.site_xpos[self._ee_site_id].copy()
+            ee_id = self._ee_site_ids[idx] if idx < len(self._ee_site_ids) else -1
+            if self._is_robot_mode() and ee_id >= 0:
+                target_pos = self._data.site_xpos[ee_id].copy()
             else:
                 cam_pos = self._agent_camera_pos_mj(idx)
                 forward, right, up = camera_vectors_mujoco(ag.yaw, ag.horizon)
@@ -551,8 +559,10 @@ class Controller:
 
     def _act_initialize(self, params: Dict[str, Any]) -> None:
         if "agentCount" in params:
-            sx, sy, _ = self._scene_spec.agent_start_pos
-            self._init_agents(int(params["agentCount"]), sx, sy)
+            new_count = max(1, int(params["agentCount"]))
+            if new_count != self.agentCount:
+                self.agentCount = new_count
+                self._load_scene(self.scene_name)
         if "gridSize" in params:
             self.gridSize = float(params["gridSize"])
         if "rotateStepDegrees" in params:
@@ -655,6 +665,12 @@ class Controller:
             return False, err
         if not spec.pickupable:
             return False, f"Object {spec.object_id} is not pickupable."
+        force = bool(params.get("forceAction", False))
+        parent_id = self._parent_receptacle.get(spec.object_id)
+        if not force and parent_id and parent_id in self._scene_spec.objects:
+            parent_spec = self._scene_spec.objects[parent_id]
+            if parent_spec.openable and self._openness_states.get(parent_id, 0.0) <= 0.05:
+                return False, f"Cannot pick up {spec.object_id}: receptacle {parent_id} is closed."
         self._held_object_id = spec.object_id
         self._parent_receptacle[spec.object_id] = None
         self._sync_held_object()
@@ -668,6 +684,9 @@ class Controller:
             return False, err
         if not target_spec.receptacle:
             return False, f"Object {target_spec.object_id} is not a receptacle."
+        force = bool(params.get("forceAction", False))
+        if not force and target_spec.openable and self._openness_states.get(target_spec.object_id, 0.0) <= 0.05:
+            return False, f"Cannot put object into closed receptacle {target_spec.object_id}."
 
         held_spec = self._scene_spec.objects[self._held_object_id]
         qpos_adr, dof_adr = self._get_freejoint_addrs(held_spec.body_name)
@@ -738,13 +757,146 @@ class Controller:
         self._apply_toggle_light(spec, new_state)
         return True, ""
 
+    def _has_active_nearby(self, object_types: Tuple[str, ...], ref_pos_mj: np.ndarray, max_dist: float) -> bool:
+        for oid, s in self._scene_spec.objects.items():
+            if s.object_type in object_types and self._toggled_states.get(oid, False):
+                bid = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_BODY, s.body_name)
+                if bid >= 0 and float(np.linalg.norm(self._data.xpos[bid] - ref_pos_mj)) <= max_dist:
+                    return True
+        return False
+
+    def _spawn_sliced_pieces(self, spec: ObjectSpec) -> None:
+        """Replace a sliced object with 2 physical sliced sub-objects in MuJoCo."""
+        derived_type = "EggCracked" if spec.object_type == "Egg" else f"{spec.object_type}Sliced"
+        tmpl = ASSET_CATALOG.get(derived_type)
+        if tmpl is None:
+            return
+
+        bid = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_BODY, spec.body_name)
+        orig_pos = self._data.xpos[bid].copy() if bid >= 0 else np.zeros(3)
+        parent_rec = self._parent_receptacle.get(spec.object_id)
+
+        # Save existing joint states & mocap poses before recompiling XML
+        saved_qpos: Dict[str, np.ndarray] = {}
+        saved_qvel: Dict[str, np.ndarray] = {}
+        for jid in range(self._model.njnt):
+            jname = mujoco.mj_id2name(self._model, mujoco.mjtObj.mjOBJ_JOINT, jid)
+            if not jname:
+                continue
+            qadr = int(self._model.jnt_qposadr[jid])
+            dadr = int(self._model.jnt_dofadr[jid])
+            jtype = int(self._model.jnt_type[jid])
+            nq = 7 if jtype == mujoco.mjtJoint.mjJNT_FREE else (4 if jtype == mujoco.mjtJoint.mjJNT_BALL else 1)
+            nv = 6 if jtype == mujoco.mjtJoint.mjJNT_FREE else (3 if jtype == mujoco.mjtJoint.mjJNT_BALL else 1)
+            saved_qpos[jname] = self._data.qpos[qadr : qadr + nq].copy()
+            saved_qvel[jname] = self._data.qvel[dadr : dadr + nv].copy()
+        saved_ctrl = self._data.ctrl.copy() if self._model.nu > 0 else None
+        saved_mocap_pos = self._data.mocap_pos.copy() if self._model.nmocap > 0 else None
+        saved_mocap_quat = self._data.mocap_quat.copy() if self._model.nmocap > 0 else None
+
+        root = ET.fromstring(self._scene_spec.xml)
+        worldbody = root.find("worldbody")
+        if worldbody is None:
+            return
+
+        # Hide original body below floor and disable its collisions
+        for b in worldbody.findall("body"):
+            if b.get("name") == spec.body_name:
+                b.set("pos", "0 0 -10")
+                for g in b.findall("geom"):
+                    g.set("contype", "0")
+                    g.set("conaffinity", "0")
+                break
+
+        # Spawn 2 sliced pieces
+        new_specs: List[ObjectSpec] = []
+        for piece_idx, dx in enumerate((-0.045, 0.045), start=1):
+            p_pos = (float(orig_pos[0] + dx), float(orig_pos[1]), float(orig_pos[2] + 0.01))
+            bname = f"{spec.body_name}_sliced_{piece_idx}"
+            _, gnames = build_asset_geoms(worldbody, tmpl, body_name=bname, pos=p_pos, freejoint=True)
+            oid = f"{spec.object_id}|{derived_type}_{piece_idx}"
+            new_spec = ObjectSpec(
+                object_id=oid,
+                object_type=derived_type,
+                name=f"{derived_type}_{piece_idx}",
+                body_name=bname,
+                geom_names=gnames,
+                pickupable=tmpl.pickupable,
+                cookable=tmpl.cookable,
+                salient_materials=tmpl.salient_materials,
+                mass=tmpl.mass,
+            )
+            self._scene_spec.objects[oid] = new_spec
+            self._parent_receptacle[oid] = parent_rec
+            new_specs.append(new_spec)
+
+        # Hide original from future pickup
+        spec.pickupable = False
+        self._parent_receptacle[spec.object_id] = None
+
+        self._scene_spec.xml = ET.tostring(root, encoding="unicode")
+        self._model = mujoco.MjModel.from_xml_string(self._scene_spec.xml)
+        self._data = mujoco.MjData(self._model)
+
+        cam_id = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_CAMERA, "agent_camera")
+        if cam_id >= 0:
+            self._model.cam_fovy[cam_id] = self.fieldOfView
+
+        # Restore joint states
+        for jid in range(self._model.njnt):
+            jname = mujoco.mj_id2name(self._model, mujoco.mjtObj.mjOBJ_JOINT, jid)
+            if jname and jname in saved_qpos:
+                qadr = int(self._model.jnt_qposadr[jid])
+                dadr = int(self._model.jnt_dofadr[jid])
+                self._data.qpos[qadr : qadr + len(saved_qpos[jname])] = saved_qpos[jname]
+                self._data.qvel[dadr : dadr + len(saved_qvel[jname])] = saved_qvel[jname]
+        # Keep original body parked underground
+        orig_fj_qadr, orig_fj_dadr = self._get_freejoint_addrs(spec.body_name)
+        if orig_fj_qadr >= 0:
+            self._data.qpos[orig_fj_qadr : orig_fj_qadr + 3] = np.array([0.0, 0.0, -10.0])
+            self._data.qvel[orig_fj_dadr : orig_fj_dadr + 6] = 0.0
+
+        if saved_ctrl is not None and self._model.nu == len(saved_ctrl):
+            self._data.ctrl[:] = saved_ctrl
+        if saved_mocap_pos is not None and self._model.nmocap == len(saved_mocap_pos):
+            self._data.mocap_pos[:] = saved_mocap_pos
+            self._data.mocap_quat[:] = saved_mocap_quat
+
+        # Re-apply toggled light states & rebuild geom->object_id map
+        for oid, s in self._scene_spec.objects.items():
+            if s.toggleable:
+                self._apply_toggle_light(s, self._toggled_states.get(oid, False))
+        self._geom_to_object_id = {}
+        for idx_o, (oid, s) in enumerate(self._scene_spec.objects.items(), start=1):
+            for gname in s.geom_names:
+                gid = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_GEOM, gname)
+                if gid >= 0:
+                    self._geom_to_object_id[gid] = oid
+            if oid not in self._object_colors:
+                self._object_colors[oid] = ((idx_o * 73) % 200 + 40, (idx_o * 151) % 200 + 40, (idx_o * 211) % 200 + 40)
+
+        if self._renderer is not None:
+            self._renderer.close()
+            self._renderer = mujoco.Renderer(self._model, height=self.height, width=self.width)
+        mujoco.mj_forward(self._model, self._data)
+
     def _act_slice(self, params: Dict[str, Any]) -> Tuple[bool, str]:
         spec, err = self._resolve_target(params)
         if spec is None:
             return False, err
         if not spec.sliceable:
             return False, f"Object {spec.object_id} is not sliceable."
+        if self._sliced_states.get(spec.object_id, False):
+            return False, f"Object {spec.object_id} is already sliced."
+        force = bool(params.get("forceAction", False))
+        if not force:
+            if self._held_object_id is None:
+                return False, "Agent must be holding a Knife or ButterKnife to slice."
+            held_type = self._scene_spec.objects[self._held_object_id].object_type
+            if held_type not in ("Knife", "ButterKnife"):
+                return False, f"Cannot slice with {held_type}; hold a Knife or ButterKnife."
         self._sliced_states[spec.object_id] = True
+        self._spawn_sliced_pieces(spec)
         return True, ""
 
     def _act_break(self, params: Dict[str, Any]) -> Tuple[bool, str]:
@@ -762,6 +914,12 @@ class Controller:
             return False, err
         if not spec.cookable:
             return False, f"Object {spec.object_id} is not cookable."
+        force = bool(params.get("forceAction", False))
+        if not force:
+            bid = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_BODY, spec.body_name)
+            pos_mj = self._data.xpos[bid] if bid >= 0 else self._agent_camera_pos_mj()
+            if not self._has_active_nearby(("StoveBurner", "Microwave", "Toaster"), pos_mj, max_dist=1.0):
+                return False, f"No active heat source (StoveBurner/Microwave/Toaster) near {spec.object_id}."
         self._cooked_states[spec.object_id] = True
         return True, ""
 
@@ -771,6 +929,16 @@ class Controller:
             return False, err
         if not spec.dirtyable:
             return False, f"Object {spec.object_id} is not dirtyable."
+        force = bool(params.get("forceAction", False))
+        if action_name == "CleanObject" and not force:
+            held_ok = (
+                self._held_object_id is not None
+                and self._scene_spec.objects[self._held_object_id].object_type in ("DishSponge", "Cloth")
+            )
+            cam_pos = self._agent_camera_pos_mj()
+            faucet_ok = self._has_active_nearby(("Faucet", "Sink"), cam_pos, max_dist=self.visibilityDistance * 1.5)
+            if not (held_ok or faucet_ok):
+                return False, "CleanObject requires an active Faucet/Sink nearby or holding a DishSponge/Cloth."
         self._dirty_states[spec.object_id] = action_name == "DirtyObject"
         return True, ""
 
@@ -780,6 +948,11 @@ class Controller:
             return False, err
         if not spec.can_fill_with_liquid:
             return False, f"Object {spec.object_id} cannot be filled with liquid."
+        force = bool(params.get("forceAction", False))
+        if action_name == "FillObjectWithLiquid" and not force:
+            cam_pos = self._agent_camera_pos_mj()
+            if not self._has_active_nearby(("Faucet", "Sink"), cam_pos, max_dist=self.visibilityDistance * 1.5):
+                return False, "FillObjectWithLiquid requires an active Faucet/Sink nearby."
         if action_name == "FillObjectWithLiquid":
             self._filled_states[spec.object_id] = str(params.get("fillLiquid", "water"))
         else:
@@ -802,24 +975,26 @@ class Controller:
         return True, ""
 
     def _act_set_robot_joints(self, params: Dict[str, Any]) -> Tuple[bool, str]:
-        if self._model.nu < 5:
-            return False, "Scene does not have robot actuators."
+        base = self._active_agent_id * 5
+        if self._model.nu < base + 5:
+            return False, "Scene does not have robot actuators for this agent."
         if "lift" in params:
-            self._data.ctrl[0] = float(np.clip(float(params["lift"]), -0.25, 0.35))
+            self._data.ctrl[base + 0] = float(np.clip(float(params["lift"]), -0.25, 0.35))
         if "shoulder" in params:
-            self._data.ctrl[1] = float(np.clip(float(params["shoulder"]), -1.57, 1.57))
+            self._data.ctrl[base + 1] = float(np.clip(float(params["shoulder"]), -1.57, 1.57))
         if "elbow" in params:
-            self._data.ctrl[2] = float(np.clip(float(params["elbow"]), -1.57, 1.57))
+            self._data.ctrl[base + 2] = float(np.clip(float(params["elbow"]), -1.57, 1.57))
         if "gripper" in params:
             g = float(np.clip(float(params["gripper"]), -0.03, 0.03))
-            self._data.ctrl[3] = -g
-            self._data.ctrl[4] = g
+            self._data.ctrl[base + 3] = -g
+            self._data.ctrl[base + 4] = g
         self._step_physics(40)
         return True, ""
 
     def _act_move_arm(self, params: Dict[str, Any]) -> Tuple[bool, str]:
-        if self._model.nu < 5:
-            return False, "Scene does not have robot actuators."
+        base = self._active_agent_id * 5
+        if self._model.nu < base + 5:
+            return False, "Scene does not have robot actuators for this agent."
         pos = params.get("position", {})
         # AI2-THOR MoveArm position is relative to agent/arm base (x: right, y: up, z: forward)
         rx = float(pos.get("x", 0.0))
@@ -838,9 +1013,9 @@ class Controller:
         target_ang = math.atan2(-rx, rz)
         shoulder = target_ang - math.atan2(l2 * math.sin(elbow), l1 + l2 * math.cos(elbow))
 
-        self._data.ctrl[0] = lift
-        self._data.ctrl[1] = float(np.clip(shoulder, -1.57, 1.57))
-        self._data.ctrl[2] = float(np.clip(elbow, -1.57, 1.57))
+        self._data.ctrl[base + 0] = lift
+        self._data.ctrl[base + 1] = float(np.clip(shoulder, -1.57, 1.57))
+        self._data.ctrl[base + 2] = float(np.clip(elbow, -1.57, 1.57))
         self._step_physics(50)
         return True, ""
 

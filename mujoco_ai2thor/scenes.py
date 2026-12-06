@@ -102,54 +102,73 @@ def _register_asset(
     return spec
 
 
-def _add_mobile_manipulator(worldbody: ET.Element, mujoco_el: ET.Element, start_pos: Tuple[float, float, float]) -> None:
-    """Add an articulated mobile manipulator robot (base + lift + 2-DOF arm + gripper + 3rd-person cam)."""
+_ROBOT_ACCENTS = (
+    "0.20 0.50 0.85 1",  # Robot 0: Blue
+    "0.88 0.38 0.15 1",  # Robot 1: Orange
+    "0.20 0.72 0.35 1",  # Robot 2: Green
+    "0.68 0.28 0.78 1",  # Robot 3: Purple
+)
+
+
+def _add_mobile_manipulator(
+    worldbody: ET.Element,
+    actuator: ET.Element,
+    start_pos: Tuple[float, float, float],
+    robot_idx: int = 0,
+) -> None:
+    """Add an articulated mobile manipulator robot (base + lift + 2-DOF arm + gripper)."""
     sx, sy, _ = start_pos
-    robot = ET.SubElement(worldbody, "body", name="robot_base", mocap="true", pos=f"{sx:.3f} {sy:.3f} 0.0")
+    prefix = "" if robot_idx == 0 else f"r{robot_idx}_"
+    base_name = "robot_base" if robot_idx == 0 else f"robot_base_{robot_idx}"
+    ee_name = "robot_ee_site" if robot_idx == 0 else f"robot_ee_site_{robot_idx}"
+    accent = _ROBOT_ACCENTS[robot_idx % len(_ROBOT_ACCENTS)]
+
+    robot = ET.SubElement(worldbody, "body", name=base_name, mocap="true", pos=f"{sx:.3f} {sy:.3f} 0.0")
     # Mobile base chassis + wheels
-    ET.SubElement(robot, "geom", name="robot_chassis", group="1", type="cylinder", pos="0 0 0.12", size="0.18 0.10", rgba="0.22 0.24 0.28 1")
-    ET.SubElement(robot, "geom", name="robot_wheel_l", group="1", type="cylinder", pos="-0.17 0 0.06", euler="0 1.5708 0", size="0.06 0.02", rgba="0.10 0.10 0.12 1")
-    ET.SubElement(robot, "geom", name="robot_wheel_r", group="1", type="cylinder", pos="0.17 0 0.06", euler="0 1.5708 0", size="0.06 0.02", rgba="0.10 0.10 0.12 1")
+    ET.SubElement(robot, "geom", name=f"{prefix}robot_chassis", group="1", type="cylinder", pos="0 0 0.12", size="0.18 0.10", rgba="0.22 0.24 0.28 1")
+    ET.SubElement(robot, "geom", name=f"{prefix}robot_wheel_l", group="1", type="cylinder", pos="-0.17 0 0.06", euler="0 1.5708 0", size="0.06 0.02", rgba="0.10 0.10 0.12 1")
+    ET.SubElement(robot, "geom", name=f"{prefix}robot_wheel_r", group="1", type="cylinder", pos="0.17 0 0.06", euler="0 1.5708 0", size="0.06 0.02", rgba="0.10 0.10 0.12 1")
     # Mast & head
-    ET.SubElement(robot, "geom", name="robot_mast", group="1", type="cylinder", pos="0 -0.05 0.55", size="0.035 0.42", rgba="0.72 0.74 0.78 1")
-    ET.SubElement(robot, "geom", name="robot_head", group="1", type="box", pos="0 0.02 0.96", size="0.07 0.06 0.04", rgba="0.18 0.20 0.24 1")
+    ET.SubElement(robot, "geom", name=f"{prefix}robot_mast", group="1", type="cylinder", pos="0 -0.05 0.55", size="0.035 0.42", rgba="0.72 0.74 0.78 1")
+    ET.SubElement(robot, "geom", name=f"{prefix}robot_head", group="1", type="box", pos="0 0.02 0.96", size="0.07 0.06 0.04", rgba=accent)
 
     # Lift carriage (slide Z)
-    lift = ET.SubElement(robot, "body", name="robot_lift", pos="0 0.03 0.55")
-    ET.SubElement(lift, "joint", name="arm_lift_joint", type="slide", axis="0 0 1", range="-0.25 0.35", damping="8.0")
-    ET.SubElement(lift, "geom", name="robot_lift_geom", group="1", type="box", size="0.05 0.05 0.04", rgba="0.20 0.50 0.85 1", mass="1.0")
+    lift_j = "arm_lift_joint" if robot_idx == 0 else f"{prefix}arm_lift_joint"
+    shoulder_j = "arm_shoulder_joint" if robot_idx == 0 else f"{prefix}arm_shoulder_joint"
+    elbow_j = "arm_elbow_joint" if robot_idx == 0 else f"{prefix}arm_elbow_joint"
+    gl_j = "gripper_l_joint" if robot_idx == 0 else f"{prefix}gripper_l_joint"
+    gr_j = "gripper_r_joint" if robot_idx == 0 else f"{prefix}gripper_r_joint"
+
+    lift = ET.SubElement(robot, "body", name=f"{prefix}robot_lift", pos="0 0.03 0.55")
+    ET.SubElement(lift, "joint", name=lift_j, type="slide", axis="0 0 1", range="-0.25 0.35", damping="8.0")
+    ET.SubElement(lift, "geom", name=f"{prefix}robot_lift_geom", group="1", type="box", size="0.05 0.05 0.04", rgba=accent, mass="1.0")
 
     # Shoulder (hinge Z) + Upper arm
-    shoulder = ET.SubElement(lift, "body", name="robot_shoulder", pos="0 0.06 0")
-    ET.SubElement(shoulder, "joint", name="arm_shoulder_joint", type="hinge", axis="0 0 1", range="-1.57 1.57", damping="3.0")
-    ET.SubElement(shoulder, "geom", name="robot_upper_arm", group="1", type="box", pos="0 0.14 0", size="0.025 0.14 0.025", rgba="0.80 0.82 0.85 1", mass="0.6")
+    shoulder = ET.SubElement(lift, "body", name=f"{prefix}robot_shoulder", pos="0 0.06 0")
+    ET.SubElement(shoulder, "joint", name=shoulder_j, type="hinge", axis="0 0 1", range="-1.57 1.57", damping="3.0")
+    ET.SubElement(shoulder, "geom", name=f"{prefix}robot_upper_arm", group="1", type="box", pos="0 0.14 0", size="0.025 0.14 0.025", rgba="0.80 0.82 0.85 1", mass="0.6")
 
     # Elbow (hinge Z) + Forearm + Gripper
-    elbow = ET.SubElement(shoulder, "body", name="robot_elbow", pos="0 0.28 0")
-    ET.SubElement(elbow, "joint", name="arm_elbow_joint", type="hinge", axis="0 0 1", range="-1.57 1.57", damping="2.0")
-    ET.SubElement(elbow, "geom", name="robot_forearm", group="1", type="box", pos="0 0.12 0", size="0.02 0.12 0.02", rgba="0.25 0.55 0.85 1", mass="0.4")
-    ET.SubElement(elbow, "site", name="robot_ee_site", pos="0 0.27 0", size="0.02")
+    elbow = ET.SubElement(shoulder, "body", name=f"{prefix}robot_elbow", pos="0 0.28 0")
+    ET.SubElement(elbow, "joint", name=elbow_j, type="hinge", axis="0 0 1", range="-1.57 1.57", damping="2.0")
+    ET.SubElement(elbow, "geom", name=f"{prefix}robot_forearm", group="1", type="box", pos="0 0.12 0", size="0.02 0.12 0.02", rgba=accent, mass="0.4")
+    ET.SubElement(elbow, "site", name=ee_name, pos="0 0.27 0", size="0.02")
 
     # Parallel gripper fingers
-    gl = ET.SubElement(elbow, "body", name="robot_gripper_l", pos="-0.03 0.25 0")
-    ET.SubElement(gl, "joint", name="gripper_l_joint", type="slide", axis="1 0 0", range="-0.03 0.03", damping="2.0")
-    ET.SubElement(gl, "geom", name="robot_gripper_l_geom", group="1", type="box", size="0.008 0.035 0.015", rgba="0.15 0.15 0.18 1", mass="0.1")
+    gl = ET.SubElement(elbow, "body", name=f"{prefix}robot_gripper_l", pos="-0.03 0.25 0")
+    ET.SubElement(gl, "joint", name=gl_j, type="slide", axis="1 0 0", range="-0.03 0.03", damping="2.0")
+    ET.SubElement(gl, "geom", name=f"{prefix}robot_gripper_l_geom", group="1", type="box", size="0.008 0.035 0.015", rgba="0.15 0.15 0.18 1", mass="0.1")
 
-    gr = ET.SubElement(elbow, "body", name="robot_gripper_r", pos="0.03 0.25 0")
-    ET.SubElement(gr, "joint", name="gripper_r_joint", type="slide", axis="1 0 0", range="-0.03 0.03", damping="2.0")
-    ET.SubElement(gr, "geom", name="robot_gripper_r_geom", group="1", type="box", size="0.008 0.035 0.015", rgba="0.15 0.15 0.18 1", mass="0.1")
-
-    # Third-party camera body (mocap)
-    tp_body = ET.SubElement(worldbody, "body", name="third_party_cam_body", mocap="true", pos="1.8 -1.8 1.6")
-    ET.SubElement(tp_body, "camera", name="third_party_camera", pos="0 0 0", quat="1 0 0 0", fovy="65")
+    gr = ET.SubElement(elbow, "body", name=f"{prefix}robot_gripper_r", pos="0.03 0.25 0")
+    ET.SubElement(gr, "joint", name=gr_j, type="slide", axis="1 0 0", range="-0.03 0.03", damping="2.0")
+    ET.SubElement(gr, "geom", name=f"{prefix}robot_gripper_r_geom", group="1", type="box", size="0.008 0.035 0.015", rgba="0.15 0.15 0.18 1", mass="0.1")
 
     # Position actuators for smooth joint control
-    actuator = ET.SubElement(mujoco_el, "actuator")
-    ET.SubElement(actuator, "position", name="act_lift", joint="arm_lift_joint", kp="120")
-    ET.SubElement(actuator, "position", name="act_shoulder", joint="arm_shoulder_joint", kp="60")
-    ET.SubElement(actuator, "position", name="act_elbow", joint="arm_elbow_joint", kp="40")
-    ET.SubElement(actuator, "position", name="act_gripper_l", joint="gripper_l_joint", kp="30")
-    ET.SubElement(actuator, "position", name="act_gripper_r", joint="gripper_r_joint", kp="30")
+    ET.SubElement(actuator, "position", name=f"{prefix}act_lift", joint=lift_j, kp="120")
+    ET.SubElement(actuator, "position", name=f"{prefix}act_shoulder", joint=shoulder_j, kp="60")
+    ET.SubElement(actuator, "position", name=f"{prefix}act_elbow", joint=elbow_j, kp="40")
+    ET.SubElement(actuator, "position", name=f"{prefix}act_gripper_l", joint=gl_j, kp="30")
+    ET.SubElement(actuator, "position", name=f"{prefix}act_gripper_r", joint=gr_j, kp="30")
 
 
 def _base_mjcf(
@@ -161,6 +180,7 @@ def _base_mjcf(
     floor_rgb1: str = "0.82 0.78 0.72",
     floor_rgb2: str = "0.72 0.67 0.60",
     wall_rgb: str = "0.92 0.91 0.88",
+    agent_count: int = 1,
 ) -> Tuple[ET.Element, ET.Element]:
     mujoco_el = ET.Element("mujoco", model=scene_name)
     ET.SubElement(mujoco_el, "compiler", angle="radian", coordinate="local")
@@ -192,7 +212,12 @@ def _base_mjcf(
     cam_body = ET.SubElement(worldbody, "body", name="agent_cam_body", mocap="true", pos="0 0 0.9")
     ET.SubElement(cam_body, "camera", name="agent_camera", pos="0 0 0", quat="1 0 0 0", fovy=str(fov))
 
-    _add_mobile_manipulator(worldbody, mujoco_el, (0.0, -1.0, 0.0))
+    tp_body = ET.SubElement(worldbody, "body", name="third_party_cam_body", mocap="true", pos="1.8 -1.8 1.6")
+    ET.SubElement(tp_body, "camera", name="third_party_camera", pos="0 0 0", quat="1 0 0 0", fovy="65")
+
+    actuator = ET.SubElement(mujoco_el, "actuator")
+    for r_idx in range(max(1, agent_count)):
+        _add_mobile_manipulator(worldbody, actuator, (0.0, -1.0, 0.0), robot_idx=r_idx)
 
     ET.SubElement(
         worldbody,
@@ -299,36 +324,48 @@ def _place_items_on_surface(
     sx, sy = span_xy
     n = len(item_types)
     idx = start_idx
-    cols = max(1, min(n, 3))
+    cols = max(1, min(n, 5))
     for i, otype in enumerate(item_types):
         tmpl = ASSET_CATALOG[otype]
         col = i % cols
         row = i // cols
         rows = max(1, (n + cols - 1) // cols)
-        ox = cx + ((col + 0.5) / cols - 0.5) * (sx * 1.4) + rng.uniform(-0.04, 0.04)
-        oy = cy + ((row + 0.5) / rows - 0.5) * (sy * 1.2) + rng.uniform(-0.04, 0.04)
+        ox = cx + ((col + 0.5) / cols - 0.5) * (sx * 1.6) + rng.uniform(-0.02, 0.02)
+        oy = cy + ((row + 0.5) / rows - 0.5) * (sy * 1.4) + rng.uniform(-0.02, 0.02)
         oz = surface_z + tmpl.half_size[2] + 0.005
         _register_asset(worldbody, objects, otype, idx, (ox, oy, oz), freejoint=True)
         idx += 1
     return idx
 
 
-def _build_kitchen(idx: int) -> SceneSpec:
+def _add_light_switch(worldbody: ET.Element, objects: Dict[str, ObjectSpec], half_x: float) -> None:
+    spec = _register_asset(worldbody, objects, "LightSwitch", 1, (-half_x + 0.02, -0.5, 1.15), light_name="ceiling_light")
+    spec.initial_toggled = True
+
+
+def _build_kitchen(idx: int, agent_count: int = 1) -> SceneSpec:
     """Build Kitchen scenes FloorPlan1..FloorPlan30."""
     scene_name = f"FloorPlan{idx}"
     if idx == 1:
         half_x, half_y = 2.5, 2.5
-        mujoco_el, worldbody = _base_mjcf(scene_name, half_x, half_y)
+        mujoco_el, worldbody = _base_mjcf(scene_name, half_x, half_y, agent_count=agent_count)
         objects: Dict[str, ObjectSpec] = {}
         _register_asset(worldbody, objects, "CounterTop", 1, (0.0, 1.95, 0.42), object_id_override="CounterTop|+00.00|+00.84|+01.95", surface_z=0.84)
         _register_asset(worldbody, objects, "DiningTable", 1, (-0.9, 0.2, 0.375), object_id_override="DiningTable|-00.90|+00.75|+00.20", surface_z=0.75)
         _add_fridge(worldbody, objects, 1, (1.85, 1.85), override_id="Fridge|+01.85|+00.90|+01.85")
         _add_drawer(worldbody, objects, 1, (0.0, 1.48, 0.65), override_id="Drawer|+00.00|+00.65|+01.48")
+        _add_cabinet(worldbody, objects, 1, (-0.85, 1.50, 1.45))
+        _add_light_switch(worldbody, objects, half_x)
 
         ET.SubElement(worldbody, "light", name="microwave_light", pos="0.8 1.65 1.05", dir="0 -1 0", diffuse="0 0 0", active="false")
         _register_asset(worldbody, objects, "Microwave", 1, (0.8, 1.9, 1.00), object_id_override="Microwave|+00.80|+01.00|+01.90", light_name="microwave_light")
         _register_asset(worldbody, objects, "Toaster", 1, (-0.65, 1.92, 0.93))
         _register_asset(worldbody, objects, "CoffeeMachine", 1, (0.50, 1.95, 1.00))
+        _register_asset(worldbody, objects, "Sink", 1, (-1.15, 1.95, 0.84), surface_z=0.88)
+        _register_asset(worldbody, objects, "SinkBasin", 1, (-1.15, 1.95, 0.86), surface_z=0.86)
+        _register_asset(worldbody, objects, "Faucet", 1, (-1.15, 2.20, 0.96))
+        _register_asset(worldbody, objects, "StoveBurner", 1, (0.05, 2.15, 0.855), surface_z=0.87)
+        _register_asset(worldbody, objects, "StoveBurner", 2, (0.30, 2.15, 0.855), surface_z=0.87)
         _register_asset(worldbody, objects, "GarbageCan", 1, (1.80, 0.85, 0.20))
 
         _register_asset(worldbody, objects, "Apple", 1, (-0.7, 0.25, 0.81), freejoint=True, object_id_override="Apple|-00.70|+00.81|+00.25")
@@ -339,6 +376,18 @@ def _build_kitchen(idx: int) -> SceneSpec:
         _register_asset(worldbody, objects, "Knife", 1, (-0.55, 0.10, 0.765), freejoint=True)
         _register_asset(worldbody, objects, "Bread", 1, (-1.15, 0.35, 0.80), freejoint=True)
         _register_asset(worldbody, objects, "Tomato", 1, (-0.45, 1.80, 0.89), freejoint=True)
+        _register_asset(worldbody, objects, "Lettuce", 1, (-0.55, 0.45, 0.83), freejoint=True)
+        _register_asset(worldbody, objects, "Potato", 1, (-0.95, 0.48, 0.80), freejoint=True)
+        _register_asset(worldbody, objects, "Egg", 1, (-1.25, 0.05, 0.80), freejoint=True)
+        _register_asset(worldbody, objects, "Fork", 1, (-0.65, -0.05, 0.765), freejoint=True)
+        _register_asset(worldbody, objects, "Spoon", 1, (-0.75, -0.05, 0.765), freejoint=True)
+        _register_asset(worldbody, objects, "ButterKnife", 1, (-1.05, -0.05, 0.765), freejoint=True)
+        _register_asset(worldbody, objects, "Pot", 1, (0.05, 2.15, 0.94), freejoint=True)
+        _register_asset(worldbody, objects, "Pan", 1, (0.30, 2.15, 0.90), freejoint=True)
+        _register_asset(worldbody, objects, "Kettle", 1, (-0.40, 2.10, 0.94), freejoint=True)
+        _register_asset(worldbody, objects, "Cup", 1, (-1.20, 0.45, 0.81), freejoint=True)
+        _register_asset(worldbody, objects, "DishSponge", 1, (-0.90, 1.80, 0.86), freejoint=True)
+        _register_asset(worldbody, objects, "Spatula", 1, (-0.10, 1.65, 0.855), freejoint=True)
 
         return SceneSpec(scene_name, (-half_x, half_x, -half_y, half_y), (0.0, -1.0, 0.0), 0.0, 0.0, objects, ET.tostring(mujoco_el, encoding="unicode"))
 
@@ -347,13 +396,15 @@ def _build_kitchen(idx: int) -> SceneSpec:
     half_y = round(rng.uniform(2.3, 3.1), 2)
     floor_c1 = f"{rng.uniform(0.75, 0.88):.2f} {rng.uniform(0.72, 0.84):.2f} {rng.uniform(0.66, 0.78):.2f}"
     floor_c2 = f"{rng.uniform(0.62, 0.74):.2f} {rng.uniform(0.60, 0.70):.2f} {rng.uniform(0.55, 0.65):.2f}"
-    mujoco_el, worldbody = _base_mjcf(scene_name, half_x, half_y, floor_rgb1=floor_c1, floor_rgb2=floor_c2)
+    mujoco_el, worldbody = _base_mjcf(scene_name, half_x, half_y, floor_rgb1=floor_c1, floor_rgb2=floor_c2, agent_count=agent_count)
     objects = {}
 
     cy = half_y - 0.55
     _register_asset(worldbody, objects, "CounterTop", 1, (0.0, cy, 0.42), surface_z=0.84)
     _add_fridge(worldbody, objects, 1, (half_x - 0.65, half_y - 0.65))
     _add_drawer(worldbody, objects, 1, (0.0, cy - 0.44, 0.65))
+    _add_cabinet(worldbody, objects, 1, (-0.85, cy - 0.40, 1.45))
+    _add_light_switch(worldbody, objects, half_x)
 
     tx = rng.choice([-0.9, 0.9, -0.8])
     ty = rng.uniform(-0.2, 0.4)
@@ -361,24 +412,28 @@ def _build_kitchen(idx: int) -> SceneSpec:
 
     ET.SubElement(worldbody, "light", name="microwave_light", pos=f"0.6 {cy - 0.25:.2f} 1.05", dir="0 -1 0", diffuse="0 0 0", active="false")
     _register_asset(worldbody, objects, "Microwave", 1, (0.6, cy, 1.00), light_name="microwave_light")
-    _register_asset(worldbody, objects, "CoffeeMachine", 1, (-0.6, cy, 1.00))
+    _register_asset(worldbody, objects, "Toaster", 1, (-0.35, cy + 0.15, 0.93))
+    _register_asset(worldbody, objects, "CoffeeMachine", 1, (-0.65, cy, 1.00))
+    _register_asset(worldbody, objects, "Sink", 1, (-1.10, cy, 0.84), surface_z=0.88)
+    _register_asset(worldbody, objects, "SinkBasin", 1, (-1.10, cy, 0.86), surface_z=0.86)
+    _register_asset(worldbody, objects, "Faucet", 1, (-1.10, cy + 0.22, 0.96))
+    _register_asset(worldbody, objects, "StoveBurner", 1, (0.10, cy + 0.18, 0.855), surface_z=0.87)
     _register_asset(worldbody, objects, "GarbageCan", 1, (-half_x + 0.45, half_y - 0.45, 0.20))
 
-    kitchen_pool = ["Apple", "Tomato", "Lettuce", "Potato", "Bread", "Egg", "Knife", "Fork", "Spoon", "Pot", "Pan", "Kettle", "Mug", "Cup", "Bowl", "Plate", "Bottle", "WineBottle", "SaltShaker", "PepperShaker"]
-    counter_items = rng.sample(kitchen_pool, k=4)
-    table_items = rng.sample([x for x in kitchen_pool if x not in counter_items], k=4)
-    next_idx = _place_items_on_surface(worldbody, objects, rng, counter_items, (0.0, cy - 0.1), (0.6, 0.2), 0.84, 1)
-    _place_items_on_surface(worldbody, objects, rng, table_items, (tx, ty), (0.5, 0.35), 0.75, next_idx)
+    counter_items = ["Bowl", "Bottle", "Pot", "Pan", "Kettle", "DishSponge", "Spatula", "SaltShaker", "PepperShaker"]
+    table_items = ["Apple", "Tomato", "Lettuce", "Potato", "Bread", "Egg", "Knife", "ButterKnife", "Fork", "Spoon", "Mug", "Cup", "Plate"]
+    next_idx = _place_items_on_surface(worldbody, objects, rng, counter_items, (0.0, cy - 0.12), (0.85, 0.18), 0.84, 1)
+    _place_items_on_surface(worldbody, objects, rng, table_items, (tx, ty), (0.55, 0.38), 0.75, next_idx)
 
     return SceneSpec(scene_name, (-half_x, half_x, -half_y, half_y), (0.0, -half_y + 0.9, 0.0), 0.0, 0.0, objects, ET.tostring(mujoco_el, encoding="unicode"))
 
 
-def _build_living_room(idx: int) -> SceneSpec:
+def _build_living_room(idx: int, agent_count: int = 1) -> SceneSpec:
     """Build Living Room scenes FloorPlan201..FloorPlan230."""
     scene_name = f"FloorPlan{idx}"
     if idx == 201:
         half_x, half_y = 2.8, 2.8
-        mujoco_el, worldbody = _base_mjcf(scene_name, half_x, half_y)
+        mujoco_el, worldbody = _base_mjcf(scene_name, half_x, half_y, agent_count=agent_count)
         objects: Dict[str, ObjectSpec] = {}
         _register_asset(worldbody, objects, "Sofa", 1, (0.0, 1.9, 0.25), object_id_override="Sofa|+00.00|+00.50|+01.90", surface_z=0.50)
         _register_asset(worldbody, objects, "CoffeeTable", 1, (0.0, 0.6, 0.22), object_id_override="CoffeeTable|+00.00|+00.44|+00.60", surface_z=0.44)
@@ -387,7 +442,10 @@ def _build_living_room(idx: int) -> SceneSpec:
         _register_asset(worldbody, objects, "ArmChair", 1, (-1.6, 1.4, 0.25), surface_z=0.50)
         _register_asset(worldbody, objects, "TVStand", 1, (0.0, -2.2, 0.25), surface_z=0.50)
         _register_asset(worldbody, objects, "Television", 1, (0.0, -2.2, 0.81))
+        _register_asset(worldbody, objects, "SideTable", 1, (-1.45, 1.9, 0.28), surface_z=0.56)
+        _register_asset(worldbody, objects, "GarbageCan", 1, (2.0, -2.0, 0.20))
         _register_asset(worldbody, objects, "HousePlant", 1, (-2.0, 2.1, 0.25))
+        _add_light_switch(worldbody, objects, half_x)
 
         _register_asset(worldbody, objects, "Book", 1, (-0.2, 0.6, 0.465), freejoint=True, object_id_override="Book|-00.20|+00.47|+00.60")
         _register_asset(worldbody, objects, "Box", 1, (0.25, 0.55, 0.50), freejoint=True, object_id_override="Box|+00.25|+00.50|+00.55")
@@ -395,113 +453,156 @@ def _build_living_room(idx: int) -> SceneSpec:
         _register_asset(worldbody, objects, "RemoteControl", 1, (0.35, 0.70, 0.46), freejoint=True)
         _register_asset(worldbody, objects, "Laptop", 1, (-0.35, 1.85, 0.52), freejoint=True)
         _register_asset(worldbody, objects, "Pillow", 1, (0.45, 1.90, 0.56), freejoint=True)
+        _register_asset(worldbody, objects, "Newspaper", 1, (-0.42, 0.52, 0.455), freejoint=True)
+        _register_asset(worldbody, objects, "TissueBox", 1, (-1.45, 1.90, 0.615), freejoint=True)
+        _register_asset(worldbody, objects, "KeyChain", 1, (0.0, 0.45, 0.455), freejoint=True)
+        _register_asset(worldbody, objects, "CreditCard", 1, (-0.15, 0.42, 0.445), freejoint=True)
+        _register_asset(worldbody, objects, "Watch", 1, (0.15, 0.42, 0.452), freejoint=True)
+        _register_asset(worldbody, objects, "Vase", 1, (0.42, -2.20, 0.62), freejoint=True)
+        _register_asset(worldbody, objects, "Candle", 1, (-0.42, -2.20, 0.555), freejoint=True)
 
         return SceneSpec(scene_name, (-half_x, half_x, -half_y, half_y), (0.0, -1.2, 0.0), 0.0, 10.0, objects, ET.tostring(mujoco_el, encoding="unicode"))
 
     rng = random.Random(2000 + idx)
     half_x = round(rng.uniform(2.6, 3.3), 2)
     half_y = round(rng.uniform(2.6, 3.3), 2)
-    mujoco_el, worldbody = _base_mjcf(scene_name, half_x, half_y, wall_rgb=f"{rng.uniform(0.86, 0.95):.2f} {rng.uniform(0.85, 0.93):.2f} {rng.uniform(0.82, 0.90):.2f}")
+    mujoco_el, worldbody = _base_mjcf(scene_name, half_x, half_y, wall_rgb=f"{rng.uniform(0.86, 0.95):.2f} {rng.uniform(0.85, 0.93):.2f} {rng.uniform(0.82, 0.90):.2f}", agent_count=agent_count)
     objects = {}
 
     sofa_y = half_y - 0.8
     _register_asset(worldbody, objects, "Sofa", 1, (0.0, sofa_y, 0.25), surface_z=0.50)
     _register_asset(worldbody, objects, "CoffeeTable", 1, (0.0, sofa_y - 1.25, 0.22), surface_z=0.44)
+    _register_asset(worldbody, objects, "SideTable", 1, (-1.45, sofa_y, 0.28), surface_z=0.56)
     _register_asset(worldbody, objects, "ArmChair", 1, (rng.choice([-1.7, 1.7]), sofa_y - 0.6, 0.25), surface_z=0.50)
+    _register_asset(worldbody, objects, "TVStand", 1, (0.0, -half_y + 0.55, 0.25), surface_z=0.50)
+    _register_asset(worldbody, objects, "Television", 1, (0.0, -half_y + 0.55, 0.81))
     ET.SubElement(worldbody, "light", name="floor_lamp_light", pos="1.7 1.7 1.55", dir="0 0 -1", diffuse="0.9 0.85 0.6", active="false")
     _register_asset(worldbody, objects, "FloorLamp", 1, (1.7, 1.7, 0.75), light_name="floor_lamp_light")
     _register_asset(worldbody, objects, "HousePlant", 1, (-half_x + 0.45, half_y - 0.45, 0.25))
+    _register_asset(worldbody, objects, "GarbageCan", 1, (half_x - 0.45, -half_y + 0.45, 0.20))
+    _add_light_switch(worldbody, objects, half_x)
 
-    living_pool = ["Book", "Newspaper", "Box", "Laptop", "CellPhone", "RemoteControl", "KeyChain", "Vase", "Statue", "Candle", "Mug", "Cup", "Pillow", "Basketball"]
-    table_items = rng.sample(living_pool, k=4)
-    sofa_items = rng.sample([x for x in living_pool if x not in table_items], k=2)
-    next_idx = _place_items_on_surface(worldbody, objects, rng, table_items, (0.0, sofa_y - 1.25), (0.5, 0.3), 0.44, 1)
-    _place_items_on_surface(worldbody, objects, rng, sofa_items, (0.0, sofa_y), (0.7, 0.2), 0.50, next_idx)
+    table_items = ["Book", "Newspaper", "Box", "RemoteControl", "KeyChain", "CreditCard", "Watch", "Mug", "TissueBox", "Candle"]
+    sofa_items = ["Pillow", "Laptop", "CellPhone"]
+    next_idx = _place_items_on_surface(worldbody, objects, rng, table_items, (0.0, sofa_y - 1.25), (0.55, 0.30), 0.44, 1)
+    _place_items_on_surface(worldbody, objects, rng, sofa_items, (0.0, sofa_y), (0.75, 0.20), 0.50, next_idx)
 
     return SceneSpec(scene_name, (-half_x, half_x, -half_y, half_y), (0.0, -half_y + 1.0, 0.0), 0.0, 10.0, objects, ET.tostring(mujoco_el, encoding="unicode"))
 
 
-def _build_bedroom(idx: int) -> SceneSpec:
+def _build_bedroom(idx: int, agent_count: int = 1) -> SceneSpec:
     """Build Bedroom scenes FloorPlan301..FloorPlan330."""
     scene_name = f"FloorPlan{idx}"
     if idx == 301:
         half_x, half_y = 2.4, 2.4
-        mujoco_el, worldbody = _base_mjcf(scene_name, half_x, half_y)
+        mujoco_el, worldbody = _base_mjcf(scene_name, half_x, half_y, agent_count=agent_count)
         objects: Dict[str, ObjectSpec] = {}
         _register_asset(worldbody, objects, "Bed", 1, (-1.1, 1.1, 0.25), object_id_override="Bed|-01.10|+00.50|+01.10", surface_z=0.50)
         _register_asset(worldbody, objects, "Desk", 1, (1.2, 1.5, 0.37), object_id_override="Desk|+01.20|+00.74|+01.50", surface_z=0.74)
         ET.SubElement(worldbody, "light", name="desk_lamp_light", pos="1.55 1.65 1.15", dir="0 0 -1", diffuse="0.9 0.85 0.65", active="false")
         _register_asset(worldbody, objects, "DeskLamp", 1, (1.55, 1.65, 0.90), object_id_override="DeskLamp|+01.55|+00.90|+01.65", light_name="desk_lamp_light")
         _register_asset(worldbody, objects, "Chair", 1, (1.2, 0.75, 0.23))
+        _register_asset(worldbody, objects, "Dresser", 1, (0.0, 2.05, 0.42), surface_z=0.84)
+        _register_asset(worldbody, objects, "Mirror", 1, (0.0, 2.32, 1.35))
         _register_asset(worldbody, objects, "GarbageCan", 1, (1.9, 0.9, 0.20))
+        _add_light_switch(worldbody, objects, half_x)
 
         _register_asset(worldbody, objects, "Book", 1, (1.05, 1.45, 0.765), freejoint=True, object_id_override="Book|+01.05|+00.77|+01.45")
         _register_asset(worldbody, objects, "Pen", 1, (1.32, 1.40, 0.76), freejoint=True, object_id_override="Pen|+01.32|+00.76|+01.40")
         _register_asset(worldbody, objects, "AlarmClock", 1, (0.80, 1.60, 0.795), freejoint=True)
         _register_asset(worldbody, objects, "CellPhone", 1, (1.45, 1.35, 0.75), freejoint=True)
         _register_asset(worldbody, objects, "Pillow", 1, (-1.1, 1.6, 0.56), freejoint=True)
+        _register_asset(worldbody, objects, "Laptop", 1, (1.15, 1.60, 0.765), freejoint=True)
+        _register_asset(worldbody, objects, "Pencil", 1, (1.40, 1.50, 0.755), freejoint=True)
+        _register_asset(worldbody, objects, "KeyChain", 1, (0.75, 1.35, 0.755), freejoint=True)
+        _register_asset(worldbody, objects, "CreditCard", 1, (0.90, 1.32, 0.745), freejoint=True)
+        _register_asset(worldbody, objects, "Watch", 1, (0.15, 2.05, 0.855), freejoint=True)
+        _register_asset(worldbody, objects, "TissueBox", 1, (-0.15, 2.05, 0.895), freejoint=True)
+        _register_asset(worldbody, objects, "Mug", 1, (1.60, 1.25, 0.80), freejoint=True)
 
         return SceneSpec(scene_name, (-half_x, half_x, -half_y, half_y), (0.2, -0.8, 0.0), 0.0, 0.0, objects, ET.tostring(mujoco_el, encoding="unicode"))
 
     rng = random.Random(3000 + idx)
     half_x = round(rng.uniform(2.3, 2.9), 2)
     half_y = round(rng.uniform(2.3, 2.9), 2)
-    mujoco_el, worldbody = _base_mjcf(scene_name, half_x, half_y)
+    mujoco_el, worldbody = _base_mjcf(scene_name, half_x, half_y, agent_count=agent_count)
     objects = {}
 
     bed_x = rng.choice([-1.1, 1.1])
     desk_x = -bed_x
     _register_asset(worldbody, objects, "Bed", 1, (bed_x, 1.1, 0.25), surface_z=0.50)
     _register_asset(worldbody, objects, "Desk", 1, (desk_x, 1.45, 0.37), surface_z=0.74)
+    _register_asset(worldbody, objects, "Dresser", 1, (0.0, half_y - 0.35, 0.42), surface_z=0.84)
+    _register_asset(worldbody, objects, "Mirror", 1, (0.0, half_y - 0.06, 1.35))
     ET.SubElement(worldbody, "light", name="desk_lamp_light", pos=f"{desk_x + 0.35:.2f} 1.60 1.15", dir="0 0 -1", diffuse="0.9 0.85 0.65", active="false")
     _register_asset(worldbody, objects, "DeskLamp", 1, (desk_x + 0.35, 1.60, 0.90), light_name="desk_lamp_light")
     _register_asset(worldbody, objects, "Chair", 1, (desk_x, 0.70, 0.23))
+    _register_asset(worldbody, objects, "GarbageCan", 1, (desk_x + 0.6, 0.85, 0.20))
+    _add_light_switch(worldbody, objects, half_x)
 
-    bed_pool = ["Pillow", "Book", "Laptop", "CellPhone", "AlarmClock", "Pen", "Pencil", "KeyChain", "Mug", "Basketball", "BaseballBat", "Cloth"]
-    desk_items = rng.sample(bed_pool, k=4)
-    bed_items = rng.sample([x for x in bed_pool if x not in desk_items], k=2)
-    next_idx = _place_items_on_surface(worldbody, objects, rng, desk_items, (desk_x, 1.45), (0.5, 0.3), 0.74, 1)
+    desk_items = ["Book", "Laptop", "CellPhone", "AlarmClock", "Pen", "Pencil", "KeyChain", "CreditCard", "Watch", "Mug", "TissueBox"]
+    bed_items = ["Pillow", "Cloth"]
+    next_idx = _place_items_on_surface(worldbody, objects, rng, desk_items, (desk_x, 1.45), (0.55, 0.30), 0.74, 1)
     _place_items_on_surface(worldbody, objects, rng, bed_items, (bed_x, 1.1), (0.5, 0.6), 0.50, next_idx)
 
     return SceneSpec(scene_name, (-half_x, half_x, -half_y, half_y), (0.0, -half_y + 0.9, 0.0), 0.0, 0.0, objects, ET.tostring(mujoco_el, encoding="unicode"))
 
 
-def _build_bathroom(idx: int) -> SceneSpec:
+def _build_bathroom(idx: int, agent_count: int = 1) -> SceneSpec:
     """Build Bathroom scenes FloorPlan401..FloorPlan430."""
     scene_name = f"FloorPlan{idx}"
     if idx == 401:
         half_x, half_y = 2.0, 2.0
-        mujoco_el, worldbody = _base_mjcf(scene_name, half_x, half_y, floor_rgb1="0.88 0.90 0.92", floor_rgb2="0.80 0.84 0.88")
+        mujoco_el, worldbody = _base_mjcf(scene_name, half_x, half_y, floor_rgb1="0.88 0.90 0.92", floor_rgb2="0.80 0.84 0.88", agent_count=agent_count)
         objects: Dict[str, ObjectSpec] = {}
         _register_asset(worldbody, objects, "CounterTop", 1, (0.0, 1.5, 0.42), object_id_override="CounterTop|+00.00|+00.84|+01.50", surface_z=0.84)
         _add_cabinet(worldbody, objects, 1, (-0.4, 1.09, 0.42), override_id="Cabinet|-00.40|+00.42|+01.09")
+        _register_asset(worldbody, objects, "Sink", 1, (0.0, 1.50, 0.84), surface_z=0.88)
+        _register_asset(worldbody, objects, "SinkBasin", 1, (0.0, 1.50, 0.86), surface_z=0.86)
+        _register_asset(worldbody, objects, "Faucet", 1, (0.0, 1.75, 0.96))
+        _register_asset(worldbody, objects, "Mirror", 1, (0.0, 1.92, 1.35))
         _register_asset(worldbody, objects, "Toilet", 1, (-1.2, 1.4, 0.22))
+        _register_asset(worldbody, objects, "Bathtub", 1, (1.4, 0.2, 0.25), surface_z=0.50)
         _register_asset(worldbody, objects, "GarbageCan", 1, (1.3, 1.4, 0.20))
+        _add_light_switch(worldbody, objects, half_x)
 
         _register_asset(worldbody, objects, "Bottle", 1, (0.2, 1.45, 0.94), freejoint=True, object_id_override="Bottle|+00.20|+00.94|+01.45")
         _register_asset(worldbody, objects, "Cup", 1, (-0.2, 1.45, 0.90), freejoint=True, object_id_override="Cup|-00.20|+00.90|+01.45")
         _register_asset(worldbody, objects, "SoapBottle", 1, (0.45, 1.45, 0.93), freejoint=True)
+        _register_asset(worldbody, objects, "SprayBottle", 1, (0.65, 1.45, 0.94), freejoint=True)
         _register_asset(worldbody, objects, "SoapBar", 1, (-0.45, 1.45, 0.86), freejoint=True)
         _register_asset(worldbody, objects, "ToiletPaper", 1, (-0.85, 1.40, 0.90), freejoint=True)
         _register_asset(worldbody, objects, "Towel", 1, (0.0, 1.65, 0.87), freejoint=True)
+        _register_asset(worldbody, objects, "HandTowel", 1, (-0.65, 1.65, 0.86), freejoint=True)
+        _register_asset(worldbody, objects, "Cloth", 1, (0.35, 1.65, 0.86), freejoint=True)
+        _register_asset(worldbody, objects, "Candle", 1, (0.75, 1.65, 0.895), freejoint=True)
+        _register_asset(worldbody, objects, "Plunger", 1, (-1.55, 1.60, 0.225), freejoint=True)
+        _register_asset(worldbody, objects, "ScrubBrush", 1, (1.15, 0.80, 0.03), freejoint=True)
 
         return SceneSpec(scene_name, (-half_x, half_x, -half_y, half_y), (0.0, -0.8, 0.0), 0.0, 0.0, objects, ET.tostring(mujoco_el, encoding="unicode"))
 
     rng = random.Random(4000 + idx)
     half_x = round(rng.uniform(1.8, 2.3), 2)
     half_y = round(rng.uniform(1.8, 2.3), 2)
-    mujoco_el, worldbody = _base_mjcf(scene_name, half_x, half_y, floor_rgb1="0.88 0.90 0.92", floor_rgb2="0.80 0.84 0.88")
+    mujoco_el, worldbody = _base_mjcf(scene_name, half_x, half_y, floor_rgb1="0.88 0.90 0.92", floor_rgb2="0.80 0.84 0.88", agent_count=agent_count)
     objects = {}
 
     cy = half_y - 0.5
     _register_asset(worldbody, objects, "CounterTop", 1, (0.0, cy, 0.42), surface_z=0.84)
     _add_cabinet(worldbody, objects, 1, (-0.4, cy - 0.41, 0.42))
+    _register_asset(worldbody, objects, "Sink", 1, (0.0, cy, 0.84), surface_z=0.88)
+    _register_asset(worldbody, objects, "SinkBasin", 1, (0.0, cy, 0.86), surface_z=0.86)
+    _register_asset(worldbody, objects, "Faucet", 1, (0.0, cy + 0.22, 0.96))
+    _register_asset(worldbody, objects, "Mirror", 1, (0.0, half_y - 0.05, 1.35))
     _register_asset(worldbody, objects, "Toilet", 1, (rng.choice([-1.2, 1.2]), cy, 0.22))
-    _register_asset(worldbody, objects, "GarbageCan", 1, (rng.choice([-1.2, 1.2]), 0.4, 0.20))
+    _register_asset(worldbody, objects, "Bathtub", 1, (rng.choice([-1.3, 1.3]), -0.2, 0.25), surface_z=0.50)
+    _register_asset(worldbody, objects, "GarbageCan", 1, (rng.choice([-1.2, 1.2]), 0.6, 0.20))
+    _add_light_switch(worldbody, objects, half_x)
 
-    bath_pool = ["Bottle", "Cup", "SoapBottle", "SprayBottle", "SoapBar", "ToiletPaper", "Towel", "Plunger", "ScrubBrush", "Candle", "Cloth"]
-    counter_items = rng.sample(bath_pool, k=5)
-    _place_items_on_surface(worldbody, objects, rng, counter_items, (0.0, cy), (0.7, 0.25), 0.84, 1)
+    counter_items = ["Bottle", "Cup", "SoapBottle", "SprayBottle", "SoapBar", "ToiletPaper", "Towel", "HandTowel", "Candle", "Cloth"]
+    _place_items_on_surface(worldbody, objects, rng, counter_items, (0.0, cy), (0.8, 0.25), 0.84, 1)
+    _register_asset(worldbody, objects, "Plunger", 1, (-half_x + 0.35, cy, 0.225), freejoint=True)
+    _register_asset(worldbody, objects, "ScrubBrush", 1, (half_x - 0.35, 0.6, 0.03), freejoint=True)
 
     return SceneSpec(scene_name, (-half_x, half_x, -half_y, half_y), (0.0, -half_y + 0.8, 0.0), 0.0, 0.0, objects, ET.tostring(mujoco_el, encoding="unicode"))
 
@@ -530,19 +631,19 @@ def list_scenes() -> List[str]:
     return ithor_scenes()
 
 
-def build_scene(scene: str) -> SceneSpec:
+def build_scene(scene: str, agent_count: int = 1) -> SceneSpec:
     """Build a SceneSpec from any of the 120 iTHOR FloorPlan names or an MJCF XML path."""
     m = _FLOORPLAN_RE.match(scene)
     if m:
         num = int(m.group(1))
         if 1 <= num <= 30:
-            return _build_kitchen(num)
+            return _build_kitchen(num, agent_count=agent_count)
         if 201 <= num <= 230:
-            return _build_living_room(num)
+            return _build_living_room(num, agent_count=agent_count)
         if 301 <= num <= 330:
-            return _build_bedroom(num)
+            return _build_bedroom(num, agent_count=agent_count)
         if 401 <= num <= 430:
-            return _build_bathroom(num)
+            return _build_bathroom(num, agent_count=agent_count)
         raise ValueError(f"Unknown FloorPlan number: {scene}. Valid ranges: 1-30, 201-230, 301-330, 401-430.")
 
     with open(scene, "r", encoding="utf-8") as f:

@@ -102,6 +102,30 @@ ASSET_CATALOG: Dict[str, AssetTemplate] = {
     "Sink": AssetTemplate("Sink", "box", (0.30, 0.24, 0.08), "0.88 0.90 0.92 1", 10.0, ("Ceramic",), receptacle=True, toggleable=True),
     "Toilet": AssetTemplate("Toilet", "toilet", (0.22, 0.28, 0.22), "0.95 0.95 0.96 1", 25.0, ("Ceramic",), openable=True, receptacle=True),
     "Bathtub": AssetTemplate("Bathtub", "box", (0.42, 0.80, 0.25), "0.94 0.95 0.96 1", 45.0, ("Ceramic",), receptacle=True),
+    # --- Additional Canonical iTHOR Fixtures, Appliances & Utensils ---
+    "SinkBasin": AssetTemplate("SinkBasin", "box", (0.26, 0.20, 0.05), "0.80 0.84 0.88 1", 8.0, ("Ceramic",), receptacle=True, can_fill_with_liquid=True),
+    "Faucet": AssetTemplate("Faucet", "cylinder", (0.025, 0.025, 0.12), "0.75 0.78 0.82 1", 1.0, ("Metal",), toggleable=True),
+    "StoveBurner": AssetTemplate("StoveBurner", "cylinder", (0.10, 0.10, 0.015), "0.18 0.18 0.20 1", 2.0, ("Metal",), toggleable=True, receptacle=True),
+    "StoveKnob": AssetTemplate("StoveKnob", "cylinder", (0.02, 0.02, 0.015), "0.25 0.25 0.28 1", 0.1, ("Plastic",), toggleable=True),
+    "LightSwitch": AssetTemplate("LightSwitch", "box", (0.04, 0.015, 0.06), "0.95 0.95 0.92 1", 0.1, ("Plastic",), toggleable=True),
+    "ButterKnife": AssetTemplate("ButterKnife", "utensil", (0.012, 0.095, 0.008), "0.80 0.82 0.85 1", 0.08, ("Metal",), pickupable=True),
+    "Spatula": AssetTemplate("Spatula", "utensil", (0.03, 0.13, 0.008), "0.22 0.22 0.25 1", 0.12, ("Metal", "Plastic"), pickupable=True),
+    "Ladle": AssetTemplate("Ladle", "utensil", (0.035, 0.13, 0.015), "0.75 0.78 0.80 1", 0.14, ("Metal",), pickupable=True),
+    "DishSponge": AssetTemplate("DishSponge", "box", (0.045, 0.03, 0.015), "0.92 0.82 0.18 1", 0.05, ("Sponge",), pickupable=True, dirtyable=True),
+    "CreditCard": AssetTemplate("CreditCard", "box", (0.042, 0.027, 0.002), "0.18 0.45 0.78 1", 0.01, ("Plastic",), pickupable=True),
+    "Watch": AssetTemplate("Watch", "cylinder", (0.02, 0.02, 0.008), "0.35 0.35 0.38 1", 0.06, ("Metal",), pickupable=True),
+    "TissueBox": AssetTemplate("TissueBox", "box", (0.11, 0.06, 0.05), "0.90 0.92 0.95 1", 0.25, ("Cardboard", "Paper"), pickupable=True),
+    "HandTowel": AssetTemplate("HandTowel", "box", (0.10, 0.08, 0.015), "0.85 0.90 0.95 1", 0.15, ("Fabric",), pickupable=True),
+    "Mirror": AssetTemplate("Mirror", "box", (0.35, 0.02, 0.45), "0.78 0.86 0.92 1", 5.0, ("Glass",), breakable=True),
+    "Shelf": AssetTemplate("Shelf", "box", (0.45, 0.18, 0.02), "0.55 0.38 0.22 1", 8.0, ("Wood",), receptacle=True),
+    "Ottoman": AssetTemplate("Ottoman", "box", (0.30, 0.30, 0.20), "0.42 0.38 0.35 1", 8.0, ("Fabric",), receptacle=True),
+    # --- Sliced / Cracked Derived Objects ---
+    "AppleSliced": AssetTemplate("AppleSliced", "sphere", (0.032, 0.032, 0.032), "0.92 0.28 0.22 1", 0.06, ("Food",), pickupable=True, cookable=True),
+    "TomatoSliced": AssetTemplate("TomatoSliced", "cylinder", (0.04, 0.04, 0.012), "0.90 0.20 0.12 1", 0.05, ("Food",), pickupable=True),
+    "LettuceSliced": AssetTemplate("LettuceSliced", "box", (0.045, 0.045, 0.015), "0.25 0.72 0.22 1", 0.08, ("Food",), pickupable=True),
+    "PotatoSliced": AssetTemplate("PotatoSliced", "cylinder", (0.035, 0.035, 0.012), "0.78 0.64 0.40 1", 0.06, ("Food",), pickupable=True, cookable=True),
+    "BreadSliced": AssetTemplate("BreadSliced", "box", (0.055, 0.055, 0.012), "0.85 0.68 0.42 1", 0.08, ("Food",), pickupable=True, cookable=True),
+    "EggCracked": AssetTemplate("EggCracked", "cylinder", (0.04, 0.04, 0.008), "0.98 0.82 0.18 1", 0.05, ("Food",), pickupable=True, cookable=True),
 }
 
 
