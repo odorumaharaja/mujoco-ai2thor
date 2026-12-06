@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mujoco-ai2thor"
+version = "0.1.0"
+description = "MuJoCo-backed drop-in alternative to the AI2-THOR embodied AI simulator"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+dependencies = [
+    "mujoco>=3.0.0",
+    "numpy>=1.24.0",
+    "pillow>=9.0.0",
+]
+
+[project.optional-dependencies]
+video = [
+    "imageio>=2.30.0",
+    "imageio-ffmpeg>=0.4.9",
+]
+dev = [
+    "pytest>=7.0.0",
+    "imageio>=2.30.0",
+    "imageio-ffmpeg>=0.4.9",
+]
+
+[tool.setuptools.packages.find]
+include = ["mujoco_ai2thor*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,87 @@
+# Architecture & Design Document
+
+`mujoco-ai2thor` is an in-process MuJoCo-backed reimplementation of the AI2-THOR Python simulator API. It replaces the Unity engine and HTTP/FIFO IPC layer with direct `mujoco` physics stepping and headless EGL offscreen rendering.
+
+## 1. Repository Structure
+
+```text
+mujoco-ai2thor/
+├── mujoco_ai2thor/
+│   ├── __init__.py       # Auto-configures MUJOCO_GL=egl on headless Linux; exports public API
+│   ├── controller.py     # AI2-THOR Controller, action dispatch, collision, physics & rendering
+│   ├── event.py          # Event container (frame, depth_frame, segmentation, third-party, metadata)
+│   ├── scenes.py         # All 120 iTHOR FloorPlans + robot MJCF builder + custom XML loader
+│   ├── assets.py         # 60+ 3D AssetTemplates with multi-geom MuJoCo bodies & semantic props
+│   ├── utils.py          # Y-up (AI2-THOR) <-> Z-up (MuJoCo) coordinate & camera transforms
+│   └── video.py          # MP4/GIF/WebP recording and side-by-side frame composition
+├── examples/
+│   ├── demo.py               # Basic navigation & object manipulation
+│   ├── render_all_floors.py  # Sample RGB/Depth/Seg renderer across floor categories or all 120
+│   ├── robot_demo.py         # Mobile manipulator robot (FPV + 3PV)
+│   └── robot_video.py        # Smooth physics-step MP4 video recording
+├── tests/
+│   └── test_controller.py    # 15 pytest tests covering all scenes, actions, robot & video
+├── docs/
+│   └── architecture.md       # This document
+├── pyproject.toml
+├── LICENSE
+└── README.md
+```
+
+## 2. Execution Flow
+
+```mermaid
+flowchart LR
+    User["User / RL Agent"] -->|"step(action, **kwargs)"| Ctrl["Controller"]
+    Ctrl -->|"Update state / ctrl"| Sim["MuJoCo MjModel + MjData"]
+    Sim -->|"mj_step() x N"| Sim
+    Sim -->|"update_scene + render"| Ren["mujoco.Renderer (EGL)"]
+    Ren -->|"RGB / Depth / Seg / 3PV"| Ev["Event"]
+    Sim -->|"xpos / xquat / states"| Ev
+    Ev -->|"Event(frame, metadata)"| User
+```
+
+Because MuJoCo runs directly in the Python process, each `step()` incurs zero network/pipe serialization overhead. For pure state/RL rollouts, setting `renderImage=False` skips offscreen rendering completely.
+
+## 3. Coordinate System Mapping
+
+AI2-THOR uses a **Y-up** convention while MuJoCo uses a **Z-up** convention:
+
+| Axis / Angle | AI2-THOR (Y-up) | MuJoCo (Z-up) |
+|---|---|---|
+| Right | `+X` | `+X` |
+| Up | `+Y` | `+Z` |
+| Forward (yaw = 0) | `+Z` | `+Y` |
+| Yaw (`rotation.y`) | Clockwise around `+Y` (deg) | Clockwise around `+Z` (rad) |
+| Pitch (`cameraHorizon`) | `+` looks down (deg) | `-Z` component of forward vector |
+
+Conversion helpers live in `mujoco_ai2thor/utils.py` (`ai2thor_to_mujoco_pos`, `mujoco_to_ai2thor_pos`, `camera_vectors_mujoco`, `camera_mat_mujoco`).
+
+## 4. Scene & Asset Pipeline
+
+- **`assets.py`**: Defines `AssetTemplate` entries for 60+ AI2-THOR object types (`salientMaterials`, `pickupable`, `openable`, `toggleable`, `receptacle`, `sliceable`, `cookable`, `breakable`, `dirtyable`, `canFillWithLiquid`, `moveable`, `mass`). `build_asset_geoms()` constructs multi-geom MJCF bodies (e.g., `Apple` with stem, `Mug` with handle, `Laptop` with screen, `Sofa`/`Bed`/`Chair` with backrests, `Lamp` with pole/shade).
+- **`scenes.py`**:
+  - Canonical layouts for `FloorPlan1` (Kitchen), `FloorPlan201` (Living Room), `FloorPlan301` (Bedroom), and `FloorPlan401` (Bathroom).
+  - Deterministic seeded procedural generation for `FloorPlan2`–`30`, `202`–`230`, `302`–`330`, and `402`–`430` (120 total scenes).
+  - Supports loading any external MuJoCo MJCF `.xml` path directly via `Controller(scene="path/to/model.xml")`.
+
+## 5. Collision & Physics
+
+- **Agent Navigation**: `MoveAhead`, `MoveBack`, `MoveLeft`, `MoveRight`, and `Teleport` sub-step along the movement vector and cast 8-direction horizontal rays (`mujoco.mj_ray`) at three heights (`0.25m`, `0.55m`, `0.85m`) against static/world geoms (excluding robot self-geoms in group `1`) and room bounds.
+- **Object Dynamics**: Pickupable objects use MuJoCo `<freejoint/>`. When picked up, their pose is synced to the agent hand offset (or `robot_ee_site` in `agentMode="arm"`). On `PutObject`, `DropHandObject`, or `ThrowObject`, they are released into MuJoCo gravity and collision physics.
+- **Articulated Joints**: `Fridge` and `Cabinet` doors use `hinge` joints; `Drawer` uses a `slide` joint. `OpenObject` / `CloseObject` actuate these joints across `open_range`.
+
+## 6. Embodied Robot (`agentMode="arm"`)
+
+In `agentMode="arm"`, the scene activates the `robot_base` mobile manipulator:
+- **Joints & Actuators**: `arm_lift_joint` (slide Z), `arm_shoulder_joint` (hinge Z), `arm_elbow_joint` (hinge Z), `gripper_l_joint`, and `gripper_r_joint`, all driven by MuJoCo `<position>` actuators (`data.ctrl`).
+- **Control Actions**:
+  - `SetRobotJoints(lift=..., shoulder=..., elbow=..., gripper=...)`: Direct joint-space position control.
+  - `MoveArm(position={"x": ..., "y": ..., "z": ...})`: Analytic 2-link planar inverse kinematics + lift height.
+- **Third-Party Camera**: `AddThirdPartyCamera` positions `third_party_cam_body`, populating `event.third_party_camera_frames`.
+
+## 7. Rendering & Video Recording
+
+- **Offscreen Rendering**: Uses `mujoco.Renderer` with EGL (`MUJOCO_GL=egl` auto-set on headless Linux when `DISPLAY` is unset).
+- **Outputs**: RGB (`event.frame`), metric depth (`event.depth_frame`), and per-object instance segmentation (`event.instance_segmentation_frame`, `event.instance_masks`, `event.instance_detections2D`).
+- **Video Recording**: `controller.start_recording(physics_stride=N)` captures frames every `N` physics sub-steps during `mj_step()`, and `controller.stop_recording("out.mp4", view="both")` exports smooth H.264 MP4 videos via `imageio-ffmpeg`.
