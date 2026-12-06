@@ -18,6 +18,7 @@ class Event:
         instance_masks: Optional[Dict[str, np.ndarray]] = None,
         instance_detections2D: Optional[Dict[str, np.ndarray]] = None,
         third_party_camera_frames: Optional[List[np.ndarray]] = None,
+        events: Optional[List["Event"]] = None,
     ) -> None:
         self.metadata: Dict[str, Any] = metadata
         self.frame: Optional[np.ndarray] = frame
@@ -26,6 +27,7 @@ class Event:
         self.instance_masks: Dict[str, np.ndarray] = instance_masks or {}
         self.instance_detections2D: Dict[str, np.ndarray] = instance_detections2D or {}
         self.third_party_camera_frames: List[np.ndarray] = third_party_camera_frames or []
+        self.events: List[Event] = events if events is not None else [self]
 
     @property
     def cv2img(self) -> Optional[np.ndarray]:

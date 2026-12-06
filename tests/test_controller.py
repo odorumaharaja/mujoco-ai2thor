@@ -269,3 +269,74 @@ def test_video_recording(tmp_path):
 
         save_video(frames, gif_path, fps=15)
         assert gif_path.exists() and gif_path.stat().st_size > 0
+
+
+def test_smart_llm_multi_agent_compatibility():
+    from mujoco_ai2thor.controller import Controller as ThorController
+
+    with ThorController(scene="FloorPlan1", width=96, height=72, agentCount=2) as c:
+        ev = c.last_event
+        assert len(ev.events) == 2
+
+        # TeleportFull for both agents (SMART-LLM pattern)
+        ev = c.step(
+            action="TeleportFull",
+            position={"x": -0.7, "y": 0.9, "z": -0.55},
+            rotation={"x": 0.0, "y": 0.0, "z": 0.0},
+            horizon=15.0,
+            standing=True,
+            agentId=0,
+        )
+        assert ev.events[0].metadata["lastActionSuccess"] is True
+
+        ev = c.step(
+            action="TeleportFull",
+            position={"x": 0.0, "y": 0.9, "z": 1.1},
+            rotation={"x": 0.0, "y": 0.0, "z": 0.0},
+            horizon=15.0,
+            standing=True,
+            agentId=1,
+        )
+        assert ev.events[1].metadata["lastActionSuccess"] is True
+
+        # Verify SMART-LLM expected metadata fields
+        apple = ev.objects_by_type("Apple")[0]
+        mug = ev.objects_by_type("Mug")[0]
+        assert "axisAlignedBoundingBox" in apple
+        assert "center" in apple["axisAlignedBoundingBox"]
+        assert "size" in apple["axisAlignedBoundingBox"]
+        assert "parentReceptacles" in apple
+        assert "receptacleObjectIds" in apple
+
+        # Agent 0 picks up Apple, Agent 1 picks up Mug independently
+        ev = c.step(action="PickupObject", objectId=apple["objectId"], agentId=0, forceAction=True)
+        assert ev.events[0].metadata["lastActionSuccess"] is True
+        ev = c.step(action="PickupObject", objectId=mug["objectId"], agentId=1, forceAction=True)
+        assert ev.events[1].metadata["lastActionSuccess"] is True
+
+        assert ev.get_object(apple["objectId"])["isPickedUp"] is True
+        assert ev.get_object(mug["objectId"])["isPickedUp"] is True
+
+
+def test_lamma_p_receptacles_and_pddl_postconditions():
+    """Verify LaMMA-P style multi-agent PDDL postconditions (parentReceptacles, receptacleObjectIds)."""
+    with Controller(scene="FloorPlan1", width=96, height=72, agentCount=2) as c:
+        ev = c.last_event
+        apple = ev.objects_by_type("Apple")[0]
+        table = ev.objects_by_type("DiningTable")[0]
+        counter = ev.objects_by_type("CounterTop")[0]
+
+        # Initially Apple rests on DiningTable
+        assert table["objectId"] in apple["parentReceptacles"]
+        assert apple["objectId"] in table["receptacleObjectIds"]
+
+        # Agent 0 picks up Apple -> leaves DiningTable
+        ev = c.step(action="PickupObject", objectId=apple["objectId"], agentId=0, forceAction=True)
+        assert ev.get_object(apple["objectId"])["parentReceptacles"] == []
+        assert apple["objectId"] not in ev.get_object(table["objectId"])["receptacleObjectIds"]
+
+        # Agent 0 places Apple onto CounterTop -> updates both parentReceptacles and receptacleObjectIds
+        ev = c.step(action="PutObject", objectId=counter["objectId"], agentId=0, forceAction=True)
+        assert ev.metadata["lastActionSuccess"] is True
+        assert counter["objectId"] in ev.get_object(apple["objectId"])["parentReceptacles"]
+        assert apple["objectId"] in ev.get_object(counter["objectId"])["receptacleObjectIds"]

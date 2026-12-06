@@ -2,15 +2,28 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import mujoco
 import numpy as np
 
+from mujoco_ai2thor.assets import ASSET_CATALOG
 from mujoco_ai2thor.event import Event
 from mujoco_ai2thor.scenes import ObjectSpec, SceneSpec, build_scene, ithor_scenes
 from mujoco_ai2thor.video import combine_side_by_side, save_video
+
+
+@dataclass
+class _AgentState:
+    """Per-agent state for single-agent and multi-agent (SMART-LLM) execution."""
+
+    xy: np.ndarray
+    yaw: float = 0.0
+    horizon: float = 0.0
+    is_standing: bool = True
+    held_object_id: Optional[str] = None
 from mujoco_ai2thor.utils import (
     ai2thor_to_mujoco_pos,
     camera_mat_mujoco,
@@ -44,6 +57,7 @@ class Controller:
         physicsStepCount: int = 20,
         fastActionEmit: bool = True,
         agentMode: str = "default",
+        agentCount: int = 1,
         **kwargs: Any,
     ) -> None:
         self.scene_name: str = scene
@@ -60,6 +74,7 @@ class Controller:
         self.physicsStepCount: int = int(physicsStepCount)
         self.fastActionEmit: bool = bool(fastActionEmit)
         self.agentMode: str = str(agentMode).lower()
+        self.agentCount: int = max(1, int(agentCount))
         self._extra_kwargs = kwargs
 
         self._scene_spec: SceneSpec
@@ -68,14 +83,9 @@ class Controller:
         self._renderer: Optional[mujoco.Renderer] = None
         self._stopped: bool = False
 
-        # Agent state (MuJoCo XY + AI2-THOR yaw/horizon)
-        self._agent_xy: np.ndarray = np.zeros(2, dtype=np.float64)
-        self._agent_yaw: float = 0.0
-        self._agent_horizon: float = 0.0
-        self._is_standing: bool = True
-
-        # Interaction & object state tracking
-        self._held_object_id: Optional[str] = None
+        # Per-agent state (supports single-agent and multi-agent SMART-LLM workflows)
+        self._agents: List[_AgentState] = []
+        self._active_agent_id: int = 0
         self._openness_states: Dict[str, float] = {}
         self._toggled_states: Dict[str, bool] = {}
         self._sliced_states: Dict[str, bool] = {}
@@ -83,6 +93,7 @@ class Controller:
         self._broken_states: Dict[str, bool] = {}
         self._dirty_states: Dict[str, bool] = {}
         self._filled_states: Dict[str, Optional[str]] = {}
+        self._parent_receptacle: Dict[str, Optional[str]] = {}
         self._geom_to_object_id: Dict[int, str] = {}
         self._object_colors: Dict[str, Tuple[int, int, int]] = {}
         self._mocap_cam_id: int = -1
@@ -152,11 +163,7 @@ class Controller:
             self._renderer = mujoco.Renderer(self._model, height=self.height, width=self.width)
 
         sx, sy, _ = self._scene_spec.agent_start_pos
-        self._agent_xy = np.array([sx, sy], dtype=np.float64)
-        self._agent_yaw = normalize_angle_deg(self._scene_spec.agent_start_yaw)
-        self._agent_horizon = float(self._scene_spec.agent_start_horizon)
-        self._is_standing = True
-        self._held_object_id = None
+        self._init_agents(self.agentCount, sx, sy)
 
         self._openness_states = {}
         self._toggled_states = {}
@@ -165,6 +172,7 @@ class Controller:
         self._broken_states = {}
         self._dirty_states = {}
         self._filled_states = {}
+        self._parent_receptacle = {}
         self._geom_to_object_id = {}
         self._object_colors = {}
 
@@ -186,12 +194,94 @@ class Controller:
         self._sync_camera_to_data()
         mujoco.mj_forward(self._model, self._data)
         self._step_physics(10)
+        self._recompute_initial_receptacles()
 
-    def _eye_height(self) -> float:
-        return self.STANDING_EYE_HEIGHT if self._is_standing else self.CROUCHING_EYE_HEIGHT
+    def _recompute_initial_receptacles(self) -> None:
+        """Infer initial parentReceptacles for pickupable objects based on XY/Z proximity."""
+        receptacles = [s for s in self._scene_spec.objects.values() if s.receptacle]
+        for oid, spec in self._scene_spec.objects.items():
+            if not spec.pickupable:
+                continue
+            bid = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_BODY, spec.body_name)
+            if bid < 0:
+                continue
+            pos = self._data.xpos[bid]
+            for rec in receptacles:
+                if rec.object_id == oid:
+                    continue
+                rbid = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_BODY, rec.body_name)
+                if rbid < 0:
+                    continue
+                rpos = self._data.xpos[rbid]
+                tmpl = ASSET_CATALOG.get(rec.object_type)
+                hx, hy, _ = tmpl.half_size if tmpl is not None else (0.5, 0.5, 0.4)
+                if abs(pos[0] - rpos[0]) <= hx + 0.05 and abs(pos[1] - rpos[1]) <= hy + 0.05 and pos[2] >= rpos[2] - 0.05:
+                    self._parent_receptacle[oid] = rec.object_id
+                    break
 
-    def _agent_camera_pos_mj(self) -> np.ndarray:
-        return np.array([self._agent_xy[0], self._agent_xy[1], self._eye_height()], dtype=np.float64)
+    def _init_agents(self, count: int, sx: float, sy: float) -> None:
+        self.agentCount = max(1, int(count))
+        self._agents = []
+        for idx in range(self.agentCount):
+            offset_x = (idx - (self.agentCount - 1) / 2.0) * 0.45 if self.agentCount > 1 else 0.0
+            self._agents.append(
+                _AgentState(
+                    xy=np.array([sx + offset_x, sy], dtype=np.float64),
+                    yaw=normalize_angle_deg(self._scene_spec.agent_start_yaw),
+                    horizon=float(self._scene_spec.agent_start_horizon),
+                    is_standing=True,
+                    held_object_id=None,
+                )
+            )
+        self._active_agent_id = 0
+
+    @property
+    def _agent_xy(self) -> np.ndarray:
+        return self._agents[self._active_agent_id].xy
+
+    @_agent_xy.setter
+    def _agent_xy(self, value: np.ndarray) -> None:
+        self._agents[self._active_agent_id].xy = value
+
+    @property
+    def _agent_yaw(self) -> float:
+        return self._agents[self._active_agent_id].yaw
+
+    @_agent_yaw.setter
+    def _agent_yaw(self, value: float) -> None:
+        self._agents[self._active_agent_id].yaw = value
+
+    @property
+    def _agent_horizon(self) -> float:
+        return self._agents[self._active_agent_id].horizon
+
+    @_agent_horizon.setter
+    def _agent_horizon(self, value: float) -> None:
+        self._agents[self._active_agent_id].horizon = value
+
+    @property
+    def _is_standing(self) -> bool:
+        return self._agents[self._active_agent_id].is_standing
+
+    @_is_standing.setter
+    def _is_standing(self, value: bool) -> None:
+        self._agents[self._active_agent_id].is_standing = value
+
+    @property
+    def _held_object_id(self) -> Optional[str]:
+        return self._agents[self._active_agent_id].held_object_id
+
+    @_held_object_id.setter
+    def _held_object_id(self, value: Optional[str]) -> None:
+        self._agents[self._active_agent_id].held_object_id = value
+
+    def _eye_height(self, agent_id: Optional[int] = None) -> float:
+        ag = self._agents[self._active_agent_id if agent_id is None else agent_id]
+        return self.STANDING_EYE_HEIGHT if ag.is_standing else self.CROUCHING_EYE_HEIGHT
+
+    def _agent_camera_pos_mj(self, agent_id: Optional[int] = None) -> np.ndarray:
+        ag = self._agents[self._active_agent_id if agent_id is None else agent_id]
+        return np.array([ag.xy[0], ag.xy[1], self._eye_height(agent_id)], dtype=np.float64)
 
     def _is_robot_mode(self) -> bool:
         return self.agentMode in ("arm", "locobot", "stretch", "robot")
@@ -219,23 +309,24 @@ class Controller:
                 self._data.mocap_pos[self._robot_mocap_id] = np.array([0.0, 0.0, -10.0], dtype=np.float64)
 
     def _sync_held_object(self) -> None:
-        if self._held_object_id is None:
-            return
-        spec = self._scene_spec.objects.get(self._held_object_id)
-        if spec is None:
-            return
-        qpos_adr, dof_adr = self._get_freejoint_addrs(spec.body_name)
-        if qpos_adr < 0:
-            return
-        if self._is_robot_mode() and self._ee_site_id >= 0:
-            target_pos = self._data.site_xpos[self._ee_site_id].copy()
-        else:
-            cam_pos = self._agent_camera_pos_mj()
-            forward, right, up = camera_vectors_mujoco(self._agent_yaw, self._agent_horizon)
-            target_pos = cam_pos + 0.45 * forward - 0.16 * up + 0.14 * right
-        self._data.qpos[qpos_adr : qpos_adr + 3] = target_pos
-        self._data.qpos[qpos_adr + 3 : qpos_adr + 7] = np.array([1.0, 0.0, 0.0, 0.0])
-        self._data.qvel[dof_adr : dof_adr + 6] = 0.0
+        for idx, ag in enumerate(self._agents):
+            if ag.held_object_id is None:
+                continue
+            spec = self._scene_spec.objects.get(ag.held_object_id)
+            if spec is None:
+                continue
+            qpos_adr, dof_adr = self._get_freejoint_addrs(spec.body_name)
+            if qpos_adr < 0:
+                continue
+            if self._is_robot_mode() and idx == self._active_agent_id and self._ee_site_id >= 0:
+                target_pos = self._data.site_xpos[self._ee_site_id].copy()
+            else:
+                cam_pos = self._agent_camera_pos_mj(idx)
+                forward, right, up = camera_vectors_mujoco(ag.yaw, ag.horizon)
+                target_pos = cam_pos + 0.45 * forward - 0.16 * up + 0.14 * right
+            self._data.qpos[qpos_adr : qpos_adr + 3] = target_pos
+            self._data.qpos[qpos_adr + 3 : qpos_adr + 7] = np.array([1.0, 0.0, 0.0, 0.0])
+            self._data.qvel[dof_adr : dof_adr + 6] = 0.0
 
     def start_recording(self, physics_stride: int = 5) -> None:
         """Start recording smooth video frames during physics steps."""
@@ -388,6 +479,11 @@ class Controller:
             action_name = str(action)
             params = dict(kwargs)
 
+        agent_id = int(params.pop("agentId", 0))
+        if agent_id < 0 or agent_id >= len(self._agents):
+            raise ValueError(f"Invalid agentId={agent_id} for agentCount={self.agentCount}")
+        self._active_agent_id = agent_id
+
         success = True
         error_message = ""
         action_return: Any = None
@@ -402,7 +498,7 @@ class Controller:
             self._is_standing = False
         elif action_name == "Stand":
             self._is_standing = True
-        elif action_name == "Teleport":
+        elif action_name in ("Teleport", "TeleportFull"):
             success, error_message = self._act_teleport(params)
         elif action_name == "PickupObject":
             success, error_message = self._act_pickup(params)
@@ -454,6 +550,9 @@ class Controller:
         return self.last_event
 
     def _act_initialize(self, params: Dict[str, Any]) -> None:
+        if "agentCount" in params:
+            sx, sy, _ = self._scene_spec.agent_start_pos
+            self._init_agents(int(params["agentCount"]), sx, sy)
         if "gridSize" in params:
             self.gridSize = float(params["gridSize"])
         if "rotateStepDegrees" in params:
@@ -513,10 +612,11 @@ class Controller:
         return True, ""
 
     def _act_teleport(self, params: Dict[str, Any]) -> Tuple[bool, str]:
+        force = bool(params.get("forceAction", False))
         if "position" in params and params["position"] is not None:
             pos_mj = ai2thor_to_mujoco_pos(params["position"])
             candidate = pos_mj[:2]
-            if not self._is_position_free(candidate):
+            if not force and not self._is_position_free(candidate):
                 return False, "Teleport target position is blocked."
             self._agent_xy = candidate
         if "rotation" in params and params["rotation"] is not None:
@@ -556,6 +656,7 @@ class Controller:
         if not spec.pickupable:
             return False, f"Object {spec.object_id} is not pickupable."
         self._held_object_id = spec.object_id
+        self._parent_receptacle[spec.object_id] = None
         self._sync_held_object()
         return True, ""
 
@@ -578,13 +679,16 @@ class Controller:
             self._data.qpos[qpos_adr + 3 : qpos_adr + 7] = np.array([1.0, 0.0, 0.0, 0.0])
             self._data.qvel[dof_adr : dof_adr + 6] = 0.0
 
+        placed_id = self._held_object_id
         self._held_object_id = None
+        self._parent_receptacle[placed_id] = target_spec.object_id
         self._step_physics(40)
         return True, ""
 
     def _act_drop(self) -> Tuple[bool, str]:
         if self._held_object_id is None:
             return False, "Agent is not holding any object."
+        self._parent_receptacle[self._held_object_id] = None
         self._held_object_id = None
         self._step_physics(60)
         return True, ""
@@ -600,6 +704,7 @@ class Controller:
             forward, _, up = camera_vectors_mujoco(self._agent_yaw, self._agent_horizon)
             self._data.qvel[dof_adr : dof_adr + 3] = forward * speed + up * 1.2
             self._data.qvel[dof_adr + 3 : dof_adr + 6] = 0.0
+        self._parent_receptacle[self._held_object_id] = None
         self._held_object_id = None
         self._step_physics(60)
         return True, ""
@@ -790,6 +895,166 @@ class Controller:
         half_fov_rad = math.radians(self.fieldOfView * 0.65)
         return cos_ang >= math.cos(half_fov_rad)
 
+    def _build_single_event(
+        self,
+        agent_id: int,
+        last_action: str,
+        success: bool,
+        error_message: str,
+        action_return: Any = None,
+    ) -> Event:
+        prev_active = self._active_agent_id
+        self._active_agent_id = agent_id
+        try:
+            self._sync_camera_to_data()
+            mujoco.mj_forward(self._model, self._data)
+
+            rgb_frame: Optional[np.ndarray] = None
+            depth_frame: Optional[np.ndarray] = None
+            seg_frame: Optional[np.ndarray] = None
+            instance_masks: Dict[str, np.ndarray] = {}
+            instance_detections2d: Dict[str, np.ndarray] = {}
+            third_party_frames: List[np.ndarray] = []
+            visible_from_seg: Optional[set[str]] = None
+
+            if self._renderer is not None:
+                if self.renderImage:
+                    self._renderer.disable_depth_rendering()
+                    self._renderer.disable_segmentation_rendering()
+                    self._renderer.update_scene(self._data, camera="agent_camera")
+                    rgb_frame = self._renderer.render().copy()
+                    if self._third_party_active:
+                        self._renderer.update_scene(self._data, camera="third_party_camera")
+                        third_party_frames.append(self._renderer.render().copy())
+
+                if self.renderDepthImage:
+                    self._renderer.enable_depth_rendering()
+                    self._renderer.update_scene(self._data, camera="agent_camera")
+                    depth_frame = self._renderer.render().copy()
+                    self._renderer.disable_depth_rendering()
+
+                if self.renderInstanceSegmentation:
+                    self._renderer.enable_segmentation_rendering()
+                    self._renderer.update_scene(self._data, camera="agent_camera")
+                    raw_seg = self._renderer.render()
+                    self._renderer.disable_segmentation_rendering()
+
+                    seg_frame = np.zeros((self.height, self.width, 3), dtype=np.uint8)
+                    geom_ids = raw_seg[:, :, 0]
+                    obj_types = raw_seg[:, :, 1]
+                    is_geom = obj_types == int(mujoco.mjtObj.mjOBJ_GEOM)
+                    visible_from_seg = set()
+
+                    for gid, oid in self._geom_to_object_id.items():
+                        mask = is_geom & (geom_ids == gid)
+                        if np.any(mask):
+                            if oid in instance_masks:
+                                instance_masks[oid] = instance_masks[oid] | mask
+                            else:
+                                instance_masks[oid] = mask
+                            seg_frame[mask] = self._object_colors[oid]
+
+                    for oid, mask in instance_masks.items():
+                        ys, xs = np.where(mask)
+                        if len(xs) > 0:
+                            instance_detections2d[oid] = np.array(
+                                [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())],
+                                dtype=np.int32,
+                            )
+                            if self._object_distance(self._scene_spec.objects[oid]) <= self.visibilityDistance:
+                                visible_from_seg.add(oid)
+
+            objects_meta: List[Dict[str, Any]] = []
+            for oid, spec in self._scene_spec.objects.items():
+                body_id = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_BODY, spec.body_name)
+                pos_mj = self._data.xpos[body_id] if body_id >= 0 else np.zeros(3)
+                quat_mj = self._data.xquat[body_id] if body_id >= 0 else np.array([1.0, 0.0, 0.0, 0.0])
+                dist = self._object_distance(spec)
+                if visible_from_seg is not None:
+                    visible = oid in visible_from_seg
+                else:
+                    visible = self._is_object_visible_ray(spec)
+
+                tmpl = ASSET_CATALOG.get(spec.object_type)
+                hx, hy, hz = tmpl.half_size if tmpl is not None else (0.1, 0.1, 0.1)
+                pos_thor = mujoco_to_ai2thor_pos(pos_mj)
+
+                fill_liquid = self._filled_states.get(oid)
+                objects_meta.append(
+                    {
+                        "objectId": oid,
+                        "objectType": spec.object_type,
+                        "name": spec.name,
+                        "position": pos_thor,
+                        "rotation": quat_to_ai2thor_euler(quat_mj),
+                        "visible": visible,
+                        "distance": dist,
+                        "salientMaterials": list(spec.salient_materials),
+                        "pickupable": spec.pickupable,
+                        "isPickedUp": any(ag.held_object_id == oid for ag in self._agents),
+                        "openable": spec.openable,
+                        "isOpen": self._openness_states.get(oid, 0.0) > 0.05 if spec.openable else False,
+                        "openness": self._openness_states.get(oid, 0.0),
+                        "toggleable": spec.toggleable,
+                        "isToggled": self._toggled_states.get(oid, False),
+                        "receptacle": spec.receptacle,
+                        "receptacleObjectIds": [
+                            child_id for child_id, rec_id in self._parent_receptacle.items() if rec_id == oid
+                        ]
+                        if spec.receptacle
+                        else [],
+                        "parentReceptacles": [self._parent_receptacle[oid]] if self._parent_receptacle.get(oid) else [],
+                        "sliceable": spec.sliceable,
+                        "isSliced": self._sliced_states.get(oid, False),
+                        "cookable": spec.cookable,
+                        "isCooked": self._cooked_states.get(oid, False),
+                        "breakable": spec.breakable,
+                        "isBroken": self._broken_states.get(oid, False),
+                        "dirtyable": spec.dirtyable,
+                        "isDirty": self._dirty_states.get(oid, False),
+                        "canFillWithLiquid": spec.can_fill_with_liquid,
+                        "isFilledWithLiquid": fill_liquid is not None,
+                        "fillLiquid": fill_liquid,
+                        "moveable": spec.moveable,
+                        "mass": spec.mass,
+                        "axisAlignedBoundingBox": {
+                            "center": pos_thor,
+                            "size": {"x": float(hx * 2.0), "y": float(hz * 2.0), "z": float(hy * 2.0)},
+                        },
+                    }
+                )
+
+            agent_pos_thor = mujoco_to_ai2thor_pos(self._agent_camera_pos_mj(agent_id))
+            metadata: Dict[str, Any] = {
+                "lastAction": last_action,
+                "lastActionSuccess": success,
+                "errorMessage": error_message,
+                "actionReturn": action_return,
+                "sceneName": self.scene_name,
+                "screenWidth": self.width,
+                "screenHeight": self.height,
+                "fov": self.fieldOfView,
+                "agent": {
+                    "position": agent_pos_thor,
+                    "rotation": {"x": 0.0, "y": self._agent_yaw, "z": 0.0},
+                    "cameraHorizon": self._agent_horizon,
+                    "isStanding": self._is_standing,
+                },
+                "objects": objects_meta,
+            }
+
+            return Event(
+                metadata=metadata,
+                frame=rgb_frame,
+                depth_frame=depth_frame,
+                instance_segmentation_frame=seg_frame,
+                instance_masks=instance_masks,
+                instance_detections2D=instance_detections2d,
+                third_party_camera_frames=third_party_frames,
+            )
+        finally:
+            self._active_agent_id = prev_active
+
     def _render_and_build_event(
         self,
         last_action: str,
@@ -797,135 +1062,27 @@ class Controller:
         error_message: str,
         action_return: Any = None,
     ) -> Event:
-        self._sync_camera_to_data()
-        mujoco.mj_forward(self._model, self._data)
+        if self.agentCount == 1:
+            return self._build_single_event(0, last_action, success, error_message, action_return)
 
-        rgb_frame: Optional[np.ndarray] = None
-        depth_frame: Optional[np.ndarray] = None
-        seg_frame: Optional[np.ndarray] = None
-        instance_masks: Dict[str, np.ndarray] = {}
-        instance_detections2d: Dict[str, np.ndarray] = {}
-        third_party_frames: List[np.ndarray] = []
-        visible_from_seg: Optional[set[str]] = None
-
-        if self._renderer is not None:
-            if self.renderImage:
-                self._renderer.disable_depth_rendering()
-                self._renderer.disable_segmentation_rendering()
-                self._renderer.update_scene(self._data, camera="agent_camera")
-                rgb_frame = self._renderer.render().copy()
-                if self._third_party_active:
-                    self._renderer.update_scene(self._data, camera="third_party_camera")
-                    third_party_frames.append(self._renderer.render().copy())
-
-            if self.renderDepthImage:
-                self._renderer.enable_depth_rendering()
-                self._renderer.update_scene(self._data, camera="agent_camera")
-                depth_frame = self._renderer.render().copy()
-                self._renderer.disable_depth_rendering()
-
-            if self.renderInstanceSegmentation:
-                self._renderer.enable_segmentation_rendering()
-                self._renderer.update_scene(self._data, camera="agent_camera")
-                raw_seg = self._renderer.render()
-                self._renderer.disable_segmentation_rendering()
-
-                seg_frame = np.zeros((self.height, self.width, 3), dtype=np.uint8)
-                geom_ids = raw_seg[:, :, 0]
-                obj_types = raw_seg[:, :, 1]
-                is_geom = obj_types == int(mujoco.mjtObj.mjOBJ_GEOM)
-                visible_from_seg = set()
-
-                for gid, oid in self._geom_to_object_id.items():
-                    mask = is_geom & (geom_ids == gid)
-                    if np.any(mask):
-                        if oid in instance_masks:
-                            instance_masks[oid] = instance_masks[oid] | mask
-                        else:
-                            instance_masks[oid] = mask
-                        seg_frame[mask] = self._object_colors[oid]
-
-                for oid, mask in instance_masks.items():
-                    ys, xs = np.where(mask)
-                    if len(xs) > 0:
-                        instance_detections2d[oid] = np.array(
-                            [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())],
-                            dtype=np.int32,
-                        )
-                        if self._object_distance(self._scene_spec.objects[oid]) <= self.visibilityDistance:
-                            visible_from_seg.add(oid)
-
-        objects_meta: List[Dict[str, Any]] = []
-        for oid, spec in self._scene_spec.objects.items():
-            body_id = mujoco.mj_name2id(self._model, mujoco.mjtObj.mjOBJ_BODY, spec.body_name)
-            pos_mj = self._data.xpos[body_id] if body_id >= 0 else np.zeros(3)
-            quat_mj = self._data.xquat[body_id] if body_id >= 0 else np.array([1.0, 0.0, 0.0, 0.0])
-            dist = self._object_distance(spec)
-            if visible_from_seg is not None:
-                visible = oid in visible_from_seg
-            else:
-                visible = self._is_object_visible_ray(spec)
-
-            fill_liquid = self._filled_states.get(oid)
-            objects_meta.append(
-                {
-                    "objectId": oid,
-                    "objectType": spec.object_type,
-                    "name": spec.name,
-                    "position": mujoco_to_ai2thor_pos(pos_mj),
-                    "rotation": quat_to_ai2thor_euler(quat_mj),
-                    "visible": visible,
-                    "distance": dist,
-                    "salientMaterials": list(spec.salient_materials),
-                    "pickupable": spec.pickupable,
-                    "isPickedUp": self._held_object_id == oid,
-                    "openable": spec.openable,
-                    "isOpen": self._openness_states.get(oid, 0.0) > 0.05 if spec.openable else False,
-                    "openness": self._openness_states.get(oid, 0.0),
-                    "toggleable": spec.toggleable,
-                    "isToggled": self._toggled_states.get(oid, False),
-                    "receptacle": spec.receptacle,
-                    "sliceable": spec.sliceable,
-                    "isSliced": self._sliced_states.get(oid, False),
-                    "cookable": spec.cookable,
-                    "isCooked": self._cooked_states.get(oid, False),
-                    "breakable": spec.breakable,
-                    "isBroken": self._broken_states.get(oid, False),
-                    "dirtyable": spec.dirtyable,
-                    "isDirty": self._dirty_states.get(oid, False),
-                    "canFillWithLiquid": spec.can_fill_with_liquid,
-                    "isFilledWithLiquid": fill_liquid is not None,
-                    "fillLiquid": fill_liquid,
-                    "moveable": spec.moveable,
-                    "mass": spec.mass,
-                }
+        all_events = [
+            self._build_single_event(
+                i,
+                last_action if i == self._active_agent_id else "Pass",
+                success if i == self._active_agent_id else True,
+                error_message if i == self._active_agent_id else "",
+                action_return if i == self._active_agent_id else None,
             )
-
-        agent_pos_thor = mujoco_to_ai2thor_pos(self._agent_camera_pos_mj())
-        metadata: Dict[str, Any] = {
-            "lastAction": last_action,
-            "lastActionSuccess": success,
-            "errorMessage": error_message,
-            "actionReturn": action_return,
-            "sceneName": self.scene_name,
-            "screenWidth": self.width,
-            "screenHeight": self.height,
-            "fov": self.fieldOfView,
-            "agent": {
-                "position": agent_pos_thor,
-                "rotation": {"x": 0.0, "y": self._agent_yaw, "z": 0.0},
-                "cameraHorizon": self._agent_horizon,
-                "isStanding": self._is_standing,
-            },
-            "objects": objects_meta,
-        }
-
+            for i in range(self.agentCount)
+        ]
+        primary = all_events[self._active_agent_id]
         return Event(
-            metadata=metadata,
-            frame=rgb_frame,
-            depth_frame=depth_frame,
-            instance_segmentation_frame=seg_frame,
-            instance_masks=instance_masks,
-            instance_detections2D=instance_detections2d,
-            third_party_camera_frames=third_party_frames,
+            metadata=primary.metadata,
+            frame=primary.frame,
+            depth_frame=primary.depth_frame,
+            instance_segmentation_frame=primary.instance_segmentation_frame,
+            instance_masks=primary.instance_masks,
+            instance_detections2D=primary.instance_detections2D,
+            third_party_camera_frames=primary.third_party_camera_frames,
+            events=all_events,
         )

@@ -23,6 +23,8 @@ No Unity binary, X11 display server, or IPC bridge is required — everything ru
   - Object state actions: `SliceObject`, `CookObject`, `BreakObject`, `DirtyObject`, `CleanObject`, `FillObjectWithLiquid`, `EmptyLiquidFromObject`, `PushObject`, `PullObject`
 - **Embodied Mobile Manipulator Robot (`agentMode="arm"`)**:
   - Articulated mobile base, lift carriage, 2-DOF arm (`SetRobotJoints` / `MoveArm` with 2-link IK), parallel gripper, and third-party observer camera (`AddThirdPartyCamera`)
+- **Multi-Agent, SMART-LLM & LaMMA-P Compatible (`agentCount > 1`)**:
+  - Supports multi-robot task planning frameworks such as **[SMART-LLM](https://github.com/SMARTlab-IU/SMART-LLM)** and **[LaMMA-P](https://github.com/tasl-lab/LaMMA-P)** (`agentCount`, `agentId`, `event.events`, `TeleportFull`, `GetReachablePositions`, `axisAlignedBoundingBox`, `parentReceptacles`, `receptacleObjectIds`, `AddThirdPartyCamera`, and object state actions)
 - **Fast Training & MP4 Video Recording**:
   - Zero-IPC in-process execution and `renderImage=False` mode for fast metadata/physics-only stepping
   - Smooth physics-step video recording (`controller.start_recording()` / `controller.stop_recording("out.mp4")`)
@@ -79,13 +81,31 @@ with Controller(
   ```bash
   PYTHONPATH=. .venv/bin/python examples/robot_video.py
   ```
+- **Multi-Agent SMART-LLM / LaMMA-P Scenario (2 Robots + MP4)**:
+  ```bash
+  PYTHONPATH=. .venv/bin/python examples/multi_agent_scenario.py
+  ```
 
 ## Supported Actions
 
-- **Navigation & Camera**: `MoveAhead`, `MoveBack`, `MoveLeft`, `MoveRight`, `RotateLeft`, `RotateRight`, `LookUp`, `LookDown`, `Crouch`, `Stand`, `Teleport`, `GetReachablePositions`
+- **Navigation & Camera**: `MoveAhead`, `MoveBack`, `MoveLeft`, `MoveRight`, `RotateLeft`, `RotateRight`, `LookUp`, `LookDown`, `Crouch`, `Stand`, `Teleport`, `TeleportFull`, `GetReachablePositions`
 - **Object Manipulation & States**: `PickupObject`, `PutObject`, `DropHandObject`, `ThrowObject`, `OpenObject`, `CloseObject`, `ToggleObjectOn`, `ToggleObjectOff`, `SliceObject`, `BreakObject`, `CookObject`, `DirtyObject`, `CleanObject`, `FillObjectWithLiquid`, `EmptyLiquidFromObject`, `PushObject`, `PullObject`
 - **Robot & Observer**: `SetRobotJoints`, `MoveArm`, `AddThirdPartyCamera`
-- **Lifecycle**: `Initialize`, `Pass`, `Done`, `reset()`, `stop()`
+- **Multi-Agent & Lifecycle**: `Initialize` (with `agentCount`), `agentId` parameter on `step()`, `Pass`, `Done`, `reset()`, `stop()`
+
+## Using with SMART-LLM & LaMMA-P
+
+`mujoco-ai2thor` supports multi-agent execution for **[SMART-LLM](https://github.com/SMARTlab-IU/SMART-LLM)** and **[LaMMA-P](https://github.com/tasl-lab/LaMMA-P)** without Unity. In those repositories' execution scripts, replace the AI2-THOR import:
+
+```python
+# Before:
+# from ai2thor.controller import Controller
+
+# After:
+from mujoco_ai2thor.controller import Controller
+```
+
+`Controller(scene="FloorPlan1", agentCount=2)` exposes `event.events[agent_id]`, `TeleportFull`, `GetReachablePositions`, `AddThirdPartyCamera`, `axisAlignedBoundingBox`, dynamic `parentReceptacles` / `receptacleObjectIds` containment tracking (for PDDL postcondition verification in LaMMA-P), and all object interaction/state actions (`PickupObject`, `PutObject`, `OpenObject`, `CloseObject`, `SliceObject`, `CleanObject`, `ToggleObjectOn`, etc.). See [Architecture & Design Document](docs/architecture.md) for details.
 
 ## Documentation
 

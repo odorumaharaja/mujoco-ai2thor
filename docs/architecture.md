@@ -85,3 +85,12 @@ In `agentMode="arm"`, the scene activates the `robot_base` mobile manipulator:
 - **Offscreen Rendering**: Uses `mujoco.Renderer` with EGL (`MUJOCO_GL=egl` auto-set on headless Linux when `DISPLAY` is unset).
 - **Outputs**: RGB (`event.frame`), metric depth (`event.depth_frame`), and per-object instance segmentation (`event.instance_segmentation_frame`, `event.instance_masks`, `event.instance_detections2D`).
 - **Video Recording**: `controller.start_recording(physics_stride=N)` captures frames every `N` physics sub-steps during `mj_step()`, and `controller.stop_recording("out.mp4", view="both")` exports smooth H.264 MP4 videos via `imageio-ffmpeg`.
+
+## 8. Multi-Agent, SMART-LLM & LaMMA-P Compatibility
+
+`mujoco-ai2thor` is compatible with multi-robot task planning frameworks including **[SMART-LLM](https://github.com/SMARTlab-IU/SMART-LLM)** (`SMARTlab-IU/SMART-LLM`) and **[LaMMA-P](https://github.com/tasl-lab/LaMMA-P)** (`tasl-lab/LaMMA-P`):
+
+- **Drop-in Import**: `from mujoco_ai2thor.controller import Controller` mirrors `from ai2thor.controller import Controller`.
+- **Multi-Agent State (`agentCount`, `agentId`)**: `Controller(agentCount=N)` and `step("Initialize", agentCount=N)` maintain `N` independent `_AgentState` instances. Passing `agentId=i` to `controller.step(...)` routes the action to agent `i`, and `event.events` returns the list of `N` per-agent `Event` objects (`event.events[i].metadata`, `event.events[i].frame`).
+- **Symbolic & PDDL Metadata**: Supports `TeleportFull`, `GetReachablePositions`, `AddThirdPartyCamera` (`event.third_party_camera_frames`), `axisAlignedBoundingBox` (`center`, `size`), dynamic `parentReceptacles` and `receptacleObjectIds` containment tracking (used for PDDL state/postcondition checks in LaMMA-P), and all object state actions (`PickupObject`, `PutObject`, `OpenObject`, `CloseObject`, `SliceObject`, `CookObject`, `BreakObject`, `DirtyObject`, `CleanObject`, `ToggleObjectOn`, `ToggleObjectOff`).
+- **Scope Note**: The 120 `FloorPlan` scenes are procedural MuJoCo equivalents of iTHOR layouts rather than exact Unity mesh coordinates, so any hardcoded Unity coordinates in custom scripts should query `GetReachablePositions` or object `position` metadata dynamically (which SMART-LLM and LaMMA-P planners do).
