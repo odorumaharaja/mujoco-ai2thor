@@ -67,6 +67,11 @@ with Controller(
 
 ## Examples
 
+- **Interactive Web UI (FloorPlan1 Explorer & Live Robot/Object Control)**:
+  ```bash
+  PYTHONPATH=. .venv/bin/python examples/interactive_ui.py --port 8080
+  ```
+  Opens a zero-dependency browser UI at `http://127.0.0.1:8080` with live FPV/Depth/Segmentation + orbitable 3PV cameras, `WASD`/`QE`/arrow-key navigation, searchable object list, and one-click `Open`/`Close`/`Turn ON`/`Turn OFF`/`Pickup`/`Slice` controls.
 - **Basic Navigation & Manipulation**:
   ```bash
   PYTHONPATH=. .venv/bin/python examples/demo.py
