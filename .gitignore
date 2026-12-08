@@ -1,33 +1,24 @@
-# Virtual environments
-.venv/
-venv/
-env/
-
-# Python cache & build artifacts
+# Python
 __pycache__/
 *.py[cod]
 *$py.class
-*.so
 *.egg-info/
 dist/
 build/
-.eggs/
-
-# Testing & tooling caches
 .pytest_cache/
-.mypy_cache/
 .ruff_cache/
-.coverage
-htmlcov/
+.mypy_cache/
 
-# Generated demo & mesh outputs
-example_outputs/
-imported_mjcf*/
+# Virtual environments & caches
+.venv/
+.cache/
 
-# OS & editor files
+# External assets downloadable from allenai/molmospaces via download.py
+assets/
+
+# Generated demo outputs
+demo_output/
+
+# OS / Editor
 .DS_Store
-Thumbs.db
 *.swp
-*.swo
-.vscode/
-.idea/
