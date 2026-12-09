@@ -39,7 +39,7 @@ class TestAI2ThorClone(unittest.TestCase):
 
             ev = ctrl.step("Crouch")
             self.assertFalse(ev.metadata["agent"]["isStanding"])
-            self.assertLess(ev.metadata["agent"]["position"]["z"], p0["z"])
+            self.assertLess(ev.metadata["agent"]["position"]["y"], p0["y"])
 
             ev = ctrl.step("Stand")
             self.assertTrue(ev.metadata["agent"]["isStanding"])

@@ -15,6 +15,7 @@ build/
 
 # External assets downloadable from allenai/molmospaces via download.py
 assets/
+external/
 
 # Generated demo outputs
 demo_output/

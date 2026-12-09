@@ -11,7 +11,9 @@ dependencies = [
     "datasets>=5.2.0",
     "huggingface-hub>=2.6.0",
     "mujoco>=4.1.0",
+    "opencv-python-headless>=5.1.0.95",
     "pillow>=13.0.0",
+    "scipy>=1.18.1",
     "tqdm>=4.70.1",
     "zstandard>=0.26.0",
 ]

@@ -10,6 +10,8 @@ if not os.environ.get("DISPLAY") and not os.environ.get("MUJOCO_GL"):
 
 import json
 import math
+import threading
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -52,9 +54,19 @@ def _id_to_color(idx: int) -> tuple[int, int, int]:
     return (r, g, b)
 
 
+def _mj_to_thor_pos(pos: np.ndarray | list[float]) -> dict[str, float]:
+    """Convert MuJoCo Z-up (x, y, z) to AI2-THOR Y-up (x, y=z_mj, z=y_mj)."""
+    return {"x": float(pos[0]), "y": float(pos[2]), "z": float(pos[1])}
+
+
+def _thor_to_mj_xy(pos: dict[str, float]) -> np.ndarray:
+    """Convert AI2-THOR Y-up position dict to MuJoCo horizontal (x, y=z_thor)."""
+    return np.array([float(pos["x"]), float(pos["z"])], dtype=np.float64)
+
+
 @dataclass
 class Event:
-    """AI2-THOR-compatible step result."""
+    """AI2-THOR-compatible step result (supports single-agent and multi-agent `.events`)."""
 
     metadata: dict[str, Any]
     frame: np.ndarray
@@ -62,6 +74,12 @@ class Event:
     instance_segmentation_frame: np.ndarray | None = None
     instance_detections2D: dict[str, list[int]] | None = None
     color_to_object_id: dict[tuple[int, int, int], str] = field(default_factory=dict)
+    third_party_camera_frames: list[np.ndarray] = field(default_factory=list)
+    events: list[Event] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.events:
+            self.events = [self]
 
     @property
     def cv2img(self) -> np.ndarray:
@@ -78,6 +96,18 @@ class Event:
     def objects_by_type(self, object_type: str) -> list[dict[str, Any]]:
         """Return all objects matching *object_type*."""
         return [o for o in self.metadata.get("objects", []) if o["objectType"] == object_type]
+
+
+@dataclass
+class _AgentState:
+    pos: np.ndarray
+    yaw_deg: float = 0.0
+    pitch_deg: float = 0.0
+    is_standing: bool = True
+    held_object_id: str | None = None
+    hand_offset: np.ndarray = field(
+        default_factory=lambda: np.array([0.55, 0.0, -0.20], dtype=np.float64)
+    )
 
 
 @dataclass
@@ -121,6 +151,7 @@ class Controller:
         renderNormalsImage: bool = False,
         snapToGrid: bool = True,
         agentMode: str = "default",
+        agentCount: int = 1,
         assets_dir: str | Path | None = None,
         physics_steps_per_action: int = 10,
         agent_eye_height: float = 1.55,
@@ -139,27 +170,23 @@ class Controller:
         self.render_normals = renderNormalsImage
         self.snap_to_grid = snapToGrid
         self.agent_mode = agentMode
+        self.agent_count = max(1, int(agentCount))
         self.physics_steps = physics_steps_per_action
         self.standing_eye_height = agent_eye_height
         self.crouch_eye_height = max(0.75, agent_eye_height - 0.55)
-        self._is_standing = True
         self._auto_sim = True
 
         self.model: mujoco.MjModel
         self.data: mujoco.MjData
-        self._renderer: mujoco.Renderer | None = None
-        self._depth_renderer: mujoco.Renderer | None = None
-        self._seg_renderer: mujoco.Renderer | None = None
+        self._lock = threading.RLock()
+        self._renderers_by_thread: dict[
+            int, tuple[mujoco.Renderer, mujoco.Renderer | None, mujoco.Renderer]
+        ] = {}
         self._objects: dict[str, _SceneObject] = {}
         self._body_to_obj_id: dict[int, str] = {}
-        self._held_object_id: str | None = None
-        self._hand_offset = np.array([0.55, 0.0, -0.20], dtype=np.float64)
-        self._hand_rot_deg = np.zeros(3, dtype=np.float64)
-
-        # Agent state in MuJoCo Z-up world coordinates
-        self._agent_pos = np.array([0.0, 0.0, self.standing_eye_height], dtype=np.float64)
-        self._agent_yaw_deg = 0.0
-        self._agent_pitch_deg = 0.0
+        self._agents: list[_AgentState] = []
+        self._third_party_cameras: list[dict[str, Any]] = []
+        self._cached_nav_grid: tuple[float, list[tuple[float, float]]] | None = None
 
         self.scene_name = scene
         self.last_event = self.reset(scene)
@@ -207,8 +234,41 @@ class Controller:
             )
         return xml_path, meta_path
 
+    def _init_agents(self, agent_count: int) -> None:
+        self.agent_count = max(1, agent_count)
+        reachable = self.get_reachable_positions()
+        center = self.model.stat.center[:2]
+        if reachable:
+            sorted_r = sorted(
+                reachable,
+                key=lambda p: (p["x"] - center[0]) ** 2 + (p["z"] - center[1]) ** 2,
+            )
+            self._agents = [
+                _AgentState(
+                    pos=np.array(
+                        [
+                            sorted_r[min(i, len(sorted_r) - 1)]["x"],
+                            sorted_r[min(i, len(sorted_r) - 1)]["z"],
+                            self.standing_eye_height,
+                        ],
+                        dtype=np.float64,
+                    )
+                )
+                for i in range(self.agent_count)
+            ]
+        else:
+            self._agents = [
+                _AgentState(
+                    pos=np.array(
+                        [float(center[0]), float(center[1]), self.standing_eye_height],
+                        dtype=np.float64,
+                    )
+                )
+                for _ in range(self.agent_count)
+            ]
+
     def reset(self, scene: str | None = None, **kwargs: Any) -> Event:
-        """Load or reset *scene* and place the agent at a collision-free starting pose."""
+        """Load or reset *scene* and place agent(s) at collision-free starting poses."""
         if scene is not None:
             self.scene_name = scene
 
@@ -217,39 +277,19 @@ class Controller:
 
         self.model = mujoco.MjModel.from_xml_path(str(xml_path))
         self.model.vis.global_.fovy = self.field_of_view
+        self.model.vis.global_.offwidth = max(int(self.model.vis.global_.offwidth), self.width)
+        self.model.vis.global_.offheight = max(int(self.model.vis.global_.offheight), self.height)
         self.data = mujoco.MjData(self.model)
         mujoco.mj_forward(self.model, self.data)
 
-        self._renderer = mujoco.Renderer(self.model, height=self.height, width=self.width)
-        if self.render_depth:
-            self._depth_renderer = mujoco.Renderer(self.model, height=self.height, width=self.width)
-            self._depth_renderer.enable_depth_rendering()
-        # Always initialize segmentation renderer for accurate visibility & optional masks
-        self._seg_renderer = mujoco.Renderer(self.model, height=self.height, width=self.width)
-        self._seg_renderer.enable_segmentation_rendering()
+        self._get_renderers()
 
         self._load_objects(meta_path)
-        self._held_object_id = None
-        self._is_standing = True
-        self._agent_yaw_deg = 0.0
-        self._agent_pitch_deg = 0.0
+        self._third_party_cameras.clear()
+        self._cached_nav_grid = None
+        self._init_agents(int(kwargs.get("agentCount", self.agent_count)))
 
-        reachable = self.get_reachable_positions()
-        if reachable:
-            center = self.model.stat.center[:2]
-            best = min(
-                reachable,
-                key=lambda p: (p["x"] - center[0]) ** 2 + (p["y"] - center[1]) ** 2,
-            )
-            self._agent_pos[:] = [best["x"], best["y"], self.standing_eye_height]
-        else:
-            self._agent_pos[:] = [
-                float(self.model.stat.center[0]),
-                float(self.model.stat.center[1]),
-                self.standing_eye_height,
-            ]
-
-        self.last_event = self._build_event("Initialize", True, "")
+        self.last_event = self._build_multi_event("Initialize", True, "", active_agent=0)
         return self.last_event
 
     def _load_objects(self, meta_path: Path) -> None:
@@ -307,17 +347,19 @@ class Controller:
             for bid in body_ids:
                 self._body_to_obj_id[bid] = obj_id
 
-    def _forward_vec(self, include_pitch: bool = False) -> np.ndarray:
-        yaw = math.radians(self._agent_yaw_deg)
-        pitch = math.radians(self._agent_pitch_deg) if include_pitch else 0.0
+    @staticmethod
+    def _forward_vec(agent: _AgentState, include_pitch: bool = False) -> np.ndarray:
+        yaw = math.radians(agent.yaw_deg)
+        pitch = math.radians(agent.pitch_deg) if include_pitch else 0.0
         cp = math.cos(pitch)
         return np.array(
             [cp * math.cos(yaw), cp * math.sin(yaw), math.sin(pitch)],
             dtype=np.float64,
         )
 
-    def _right_vec(self) -> np.ndarray:
-        yaw = math.radians(self._agent_yaw_deg)
+    @staticmethod
+    def _right_vec(agent: _AgentState) -> np.ndarray:
+        yaw = math.radians(agent.yaw_deg)
         return np.array([math.sin(yaw), -math.cos(yaw), 0.0], dtype=np.float64)
 
     def _is_position_free(self, xy: np.ndarray, radius: float = 0.22) -> bool:
@@ -348,32 +390,68 @@ class Controller:
         return True
 
     def get_reachable_positions(self, grid_size: float | None = None) -> list[dict[str, float]]:
-        """Sample collision-free floor positions on a regular grid."""
+        """Sample collision-free floor positions in AI2-THOR Y-up coordinates."""
         step = grid_size or self.grid_size
         xs = self.data.geom_xpos[:, 0]
         ys = self.data.geom_xpos[:, 1]
         min_x, max_x = float(xs.min()), float(xs.max())
         min_y, max_y = float(ys.min()), float(ys.max())
 
-        z_eye = self.standing_eye_height if self._is_standing else self.crouch_eye_height
         positions: list[dict[str, float]] = []
         x = math.ceil(min_x / step) * step
         while x <= max_x:
             y = math.ceil(min_y / step) * step
             while y <= max_y:
                 if self._is_position_free(np.array([x, y], dtype=np.float64)):
-                    positions.append({"x": round(x, 3), "y": round(y, 3), "z": z_eye})
+                    positions.append({"x": round(x, 3), "y": self.standing_eye_height, "z": round(y, 3)})
                 y += step
             x += step
         return positions
 
-    def _move(self, delta_xy: np.ndarray) -> tuple[bool, str]:
+    def _next_nav_waypoint(self, start_xy: np.ndarray, goal_xy: np.ndarray) -> np.ndarray:
+        """Compute next collision-free waypoint from *start_xy* toward *goal_xy* via BFS."""
+        if self._cached_nav_grid is None or self._cached_nav_grid[0] != self.grid_size:
+            pts = [(p["x"], p["z"]) for p in self.get_reachable_positions()]
+            self._cached_nav_grid = (self.grid_size, pts)
+        pts = self._cached_nav_grid[1]
+        if not pts:
+            return goal_xy
+
+        sx, sy = float(start_xy[0]), float(start_xy[1])
+        gx, gy = float(goal_xy[0]), float(goal_xy[1])
+        start_idx = min(range(len(pts)), key=lambda i: (pts[i][0] - sx) ** 2 + (pts[i][1] - sy) ** 2)
+        goal_idx = min(range(len(pts)), key=lambda i: (pts[i][0] - gx) ** 2 + (pts[i][1] - gy) ** 2)
+        if start_idx == goal_idx:
+            return goal_xy
+
+        max_edge = self.grid_size * 1.45
+        q = deque([start_idx])
+        parent: dict[int, int | None] = {start_idx: None}
+        while q:
+            cur = q.popleft()
+            if cur == goal_idx:
+                break
+            cx, cy = pts[cur]
+            for nxt, (nx, ny) in enumerate(pts):
+                if nxt not in parent and math.hypot(nx - cx, ny - cy) <= max_edge:
+                    parent[nxt] = cur
+                    q.append(nxt)
+
+        if goal_idx not in parent:
+            return goal_xy
+
+        node = goal_idx
+        while parent[node] is not None and parent[node] != start_idx:
+            node = parent[node]  # type: ignore[assignment]
+        return np.array(pts[node], dtype=np.float64)
+
+    def _move(self, agent: _AgentState, delta_xy: np.ndarray) -> tuple[bool, str]:
         dist = float(np.linalg.norm(delta_xy))
         if dist < 1e-6:
             return True, ""
 
         steps = max(1, int(math.ceil(dist / 0.1)))
-        cur = self._agent_pos[:2].copy()
+        cur = agent.pos[:2].copy()
         inc = delta_xy / steps
         for _ in range(steps):
             nxt = cur + inc
@@ -381,46 +459,49 @@ class Controller:
                 return False, "Blocked by obstacle or out of floor bounds."
             cur = nxt
 
-        self._agent_pos[0] = float(cur[0])
-        self._agent_pos[1] = float(cur[1])
+        agent.pos[0] = float(cur[0])
+        agent.pos[1] = float(cur[1])
         return True, ""
 
-    def _update_held_object_pose(self) -> None:
-        if self._held_object_id is None:
-            return
-        obj = self._objects.get(self._held_object_id)
-        if obj is None or obj.free_qpos_adr is None:
-            return
-        fwd = self._forward_vec(include_pitch=True)
-        right = self._right_vec()
-        up = np.cross(right, fwd)
-        hand_pos = (
-            self._agent_pos
-            + fwd * self._hand_offset[0]
-            + right * self._hand_offset[1]
-            + up * self._hand_offset[2]
-        )
-        adr = obj.free_qpos_adr
-        self.data.qpos[adr : adr + 3] = hand_pos
-        if obj.free_dof_adr is not None:
-            self.data.qvel[obj.free_dof_adr : obj.free_dof_adr + 6] = 0.0
+    def _update_held_objects(self) -> None:
+        for agent in self._agents:
+            if agent.held_object_id is None:
+                continue
+            obj = self._objects.get(agent.held_object_id)
+            if obj is None or obj.free_qpos_adr is None:
+                continue
+            fwd = self._forward_vec(agent, include_pitch=True)
+            right = self._right_vec(agent)
+            up = np.cross(right, fwd)
+            hand_pos = (
+                agent.pos
+                + fwd * agent.hand_offset[0]
+                + right * agent.hand_offset[1]
+                + up * agent.hand_offset[2]
+            )
+            adr = obj.free_qpos_adr
+            self.data.qpos[adr : adr + 3] = hand_pos
+            if obj.free_dof_adr is not None:
+                self.data.qvel[obj.free_dof_adr : obj.free_dof_adr + 6] = 0.0
 
     def _find_target_object(
         self,
+        agent: _AgentState,
         object_id: str | None,
         require_pickupable: bool = False,
         require_openable: bool = False,
+        force_action: bool = False,
     ) -> tuple[_SceneObject | None, str]:
         if object_id is not None:
             obj = self._objects.get(object_id)
             if obj is None:
                 return None, f"Object '{object_id}' not found."
-            dist = float(np.linalg.norm(self.data.xpos[obj.root_body_id] - self._agent_pos))
-            if dist > self.visibility_distance + 0.75:
+            dist = float(np.linalg.norm(self.data.xpos[obj.root_body_id] - agent.pos))
+            if not force_action and dist > self.visibility_distance + 0.75:
                 return None, f"Object '{object_id}' is too far ({dist:.2f}m)."
             return obj, ""
 
-        fwd = self._forward_vec(include_pitch=True)
+        fwd = self._forward_vec(agent, include_pitch=True)
         best_obj: _SceneObject | None = None
         best_score = float("inf")
         for obj in self._objects.values():
@@ -428,9 +509,9 @@ class Controller:
                 continue
             if require_openable and not obj.joint_ids:
                 continue
-            vec = self.data.xpos[obj.root_body_id] - self._agent_pos
+            vec = self.data.xpos[obj.root_body_id] - agent.pos
             dist = float(np.linalg.norm(vec))
-            if dist > self.visibility_distance or dist < 1e-4:
+            if (not force_action and dist > self.visibility_distance) or dist < 1e-4:
                 continue
             if float(np.dot(vec / dist, fwd)) < 0.35:
                 continue
@@ -452,80 +533,129 @@ class Controller:
             action_name = action
             params = kwargs
 
+        agent_id = int(params.get("agentId", 0))
+        if not (0 <= agent_id < len(self._agents)):
+            agent_id = 0
+        agent = self._agents[agent_id]
+        force_action = bool(params.get("forceAction", False))
+
         success = True
         error_msg = ""
         action_return: Any = None
 
-        if action_name in ("Pass", "Initialize", "Done"):
+        if action_name == "Initialize":
+            if "gridSize" in params:
+                self.grid_size = float(params["gridSize"])
+            if "rotateStepDegrees" in params:
+                self.rotate_step_degrees = float(params["rotateStepDegrees"])
+            if "visibilityDistance" in params:
+                self.visibility_distance = float(params["visibilityDistance"])
+            if "fieldOfView" in params:
+                self.field_of_view = float(params["fieldOfView"])
+                self.model.vis.global_.fovy = self.field_of_view
+            if "agentCount" in params:
+                self._init_agents(int(params["agentCount"]))
+        elif action_name in ("Pass", "Done"):
             pass
         elif action_name == "MoveAhead":
             mag = float(params.get("moveMagnitude", self.grid_size))
-            success, error_msg = self._move(self._forward_vec()[:2] * mag)
+            success, error_msg = self._move(agent, self._forward_vec(agent)[:2] * mag)
         elif action_name == "MoveBack":
             mag = float(params.get("moveMagnitude", self.grid_size))
-            success, error_msg = self._move(-self._forward_vec()[:2] * mag)
+            success, error_msg = self._move(agent, -self._forward_vec(agent)[:2] * mag)
         elif action_name == "MoveRight":
             mag = float(params.get("moveMagnitude", self.grid_size))
-            success, error_msg = self._move(self._right_vec()[:2] * mag)
+            success, error_msg = self._move(agent, self._right_vec(agent)[:2] * mag)
         elif action_name == "MoveLeft":
             mag = float(params.get("moveMagnitude", self.grid_size))
-            success, error_msg = self._move(-self._right_vec()[:2] * mag)
+            success, error_msg = self._move(agent, -self._right_vec(agent)[:2] * mag)
         elif action_name == "RotateLeft":
             deg = float(params.get("degrees", self.rotate_step_degrees))
-            self._agent_yaw_deg = (self._agent_yaw_deg + deg) % 360.0
+            agent.yaw_deg = (agent.yaw_deg + deg) % 360.0
         elif action_name == "RotateRight":
             deg = float(params.get("degrees", self.rotate_step_degrees))
-            self._agent_yaw_deg = (self._agent_yaw_deg - deg) % 360.0
+            agent.yaw_deg = (agent.yaw_deg - deg) % 360.0
         elif action_name == "LookUp":
             deg = float(params.get("degrees", 30.0))
-            self._agent_pitch_deg = min(60.0, self._agent_pitch_deg + deg)
+            agent.pitch_deg = min(60.0, agent.pitch_deg + deg)
         elif action_name == "LookDown":
             deg = float(params.get("degrees", 30.0))
-            self._agent_pitch_deg = max(-60.0, self._agent_pitch_deg - deg)
+            agent.pitch_deg = max(-60.0, agent.pitch_deg - deg)
         elif action_name == "Crouch":
-            self._is_standing = False
-            self._agent_pos[2] = self.crouch_eye_height
+            agent.is_standing = False
+            agent.pos[2] = self.crouch_eye_height
         elif action_name == "Stand":
-            self._is_standing = True
-            self._agent_pos[2] = self.standing_eye_height
+            agent.is_standing = True
+            agent.pos[2] = self.standing_eye_height
         elif action_name in ("Teleport", "TeleportFull"):
             pos = params.get("position")
             if pos is not None:
-                target_xy = np.array([float(pos["x"]), float(pos["y"])], dtype=np.float64)
-                if self._is_position_free(target_xy, radius=0.18):
-                    self._agent_pos[0] = float(target_xy[0])
-                    self._agent_pos[1] = float(target_xy[1])
-                    if "z" in pos:
-                        self._agent_pos[2] = float(pos["z"])
+                target_xy = _thor_to_mj_xy(pos)
+                if force_action or self._is_position_free(target_xy, radius=0.18):
+                    agent.pos[0] = float(target_xy[0])
+                    agent.pos[1] = float(target_xy[1])
+                    if "y" in pos:
+                        agent.pos[2] = float(pos["y"])
                 else:
                     success, error_msg = False, "Teleport target position is blocked."
             if success and "rotation" in params:
                 rot = params["rotation"]
-                self._agent_yaw_deg = float(rot["y"] if isinstance(rot, dict) else rot) % 360.0
+                agent.yaw_deg = float(rot["y"] if isinstance(rot, dict) else rot) % 360.0
             if success and "horizon" in params:
-                self._agent_pitch_deg = max(-60.0, min(60.0, float(params["horizon"])))
+                agent.pitch_deg = max(-60.0, min(60.0, float(params["horizon"])))
             if success and "standing" in params:
-                self._is_standing = bool(params["standing"])
-                self._agent_pos[2] = (
-                    self.standing_eye_height if self._is_standing else self.crouch_eye_height
+                agent.is_standing = bool(params["standing"])
+                agent.pos[2] = (
+                    self.standing_eye_height if agent.is_standing else self.crouch_eye_height
                 )
-        elif action_name == "PickupObject":
-            if self._held_object_id is not None:
-                success, error_msg = False, f"Already holding '{self._held_object_id}'."
+        elif action_name == "ObjectNavExpertAction":
+            target_pos = params.get("position")
+            if target_pos is None:
+                success, error_msg = False, "ObjectNavExpertAction requires 'position'."
             else:
-                obj, err = self._find_target_object(params.get("objectId"), require_pickupable=True)
+                target_xy = _thor_to_mj_xy(target_pos)
+                dist = float(np.linalg.norm(target_xy - agent.pos[:2]))
+                if dist <= max(0.25, self.grid_size * 0.9):
+                    action_return = None
+                else:
+                    waypoint_xy = self._next_nav_waypoint(agent.pos[:2], target_xy)
+                    delta = waypoint_xy - agent.pos[:2]
+                    desired_yaw = math.degrees(math.atan2(delta[1], delta[0])) % 360.0
+                    diff = (desired_yaw - agent.yaw_deg + 180.0) % 360.0 - 180.0
+                    if abs(diff) > max(15.0, self.rotate_step_degrees * 0.6):
+                        action_return = "RotateLeft" if diff > 0 else "RotateRight"
+                    else:
+                        action_return = "MoveAhead"
+        elif action_name == "GetMapViewCameraProperties":
+            cx, cy = float(self.model.stat.center[0]), float(self.model.stat.center[1])
+            extent = max(4.0, float(self.model.stat.extent) * 0.75)
+            action_return = {
+                "position": {"x": cx, "y": extent, "z": cy},
+                "rotation": {"x": 90.0, "y": 0.0, "z": 0.0},
+                "fieldOfView": float(self.model.vis.global_.fovy),
+                "orthographic": False,
+            }
+        elif action_name == "AddThirdPartyCamera":
+            self._third_party_cameras.append(dict(params))
+        elif action_name == "PickupObject":
+            if agent.held_object_id is not None:
+                success, error_msg = False, f"Already holding '{agent.held_object_id}'."
+            else:
+                obj, err = self._find_target_object(
+                    agent, params.get("objectId"), require_pickupable=True, force_action=force_action
+                )
                 if obj is None:
                     success, error_msg = False, err
                 elif obj.is_static or obj.free_qpos_adr is None:
                     success, error_msg = False, f"Object '{obj.object_id}' is not pickupable."
                 else:
-                    self._held_object_id = obj.object_id
-                    self._hand_offset[:] = [0.55, 0.0, -0.20]
+                    agent.held_object_id = obj.object_id
+                    agent.hand_offset[:] = [0.55, 0.0, -0.20]
         elif action_name in ("DropHandObject", "PutObject", "ThrowObject"):
-            if self._held_object_id is None:
+            if agent.held_object_id is None:
                 success, error_msg = False, "Not holding any object."
             else:
-                obj = self._objects[self._held_object_id]
+                obj = self._objects[agent.held_object_id]
                 if action_name == "PutObject" and params.get("objectId") in self._objects:
                     rec = self._objects[params["objectId"]]
                     rec_pos = self.data.xpos[rec.root_body_id].copy()
@@ -535,9 +665,9 @@ class Controller:
                         )
                 elif action_name == "ThrowObject" and obj.free_dof_adr is not None:
                     mag = float(params.get("moveMagnitude", 5.0))
-                    vel = self._forward_vec(include_pitch=True) * max(1.0, mag * 0.6)
+                    vel = self._forward_vec(agent, include_pitch=True) * max(1.0, mag * 0.6)
                     self.data.qvel[obj.free_dof_adr : obj.free_dof_adr + 3] = vel
-                self._held_object_id = None
+                agent.held_object_id = None
         elif action_name in (
             "MoveHeldObjectAhead",
             "MoveHeldObjectBack",
@@ -546,7 +676,7 @@ class Controller:
             "MoveHeldObjectUp",
             "MoveHeldObjectDown",
         ):
-            if self._held_object_id is None:
+            if agent.held_object_id is None:
                 success, error_msg = False, "Not holding any object."
             else:
                 mag = float(params.get("moveMagnitude", 0.1))
@@ -558,13 +688,15 @@ class Controller:
                     "MoveHeldObjectUp": np.array([0.0, 0.0, mag]),
                     "MoveHeldObjectDown": np.array([0.0, 0.0, -mag]),
                 }
-                self._hand_offset = np.clip(
-                    self._hand_offset + delta_map[action_name],
+                agent.hand_offset = np.clip(
+                    agent.hand_offset + delta_map[action_name],
                     [0.2, -0.5, -0.6],
                     [1.2, 0.5, 0.5],
                 )
         elif action_name in ("OpenObject", "CloseObject"):
-            obj, err = self._find_target_object(params.get("objectId"), require_openable=True)
+            obj, err = self._find_target_object(
+                agent, params.get("objectId"), require_openable=True, force_action=force_action
+            )
             if obj is None:
                 success, error_msg = False, err
             elif not obj.joint_ids:
@@ -583,45 +715,57 @@ class Controller:
                 obj.openness = target_openness
                 obj.is_open = target_openness > 0.05
         elif action_name in ("ToggleObjectOn", "ToggleObjectOff"):
-            obj, err = self._find_target_object(params.get("objectId"))
+            obj, err = self._find_target_object(
+                agent, params.get("objectId"), force_action=force_action
+            )
             if obj is None:
                 success, error_msg = False, err
-            elif obj.category not in TOGGLEABLE_CATEGORIES:
+            elif not force_action and obj.category not in TOGGLEABLE_CATEGORIES:
                 success, error_msg = False, f"Object '{obj.object_id}' is not toggleable."
             else:
                 obj.is_toggled = action_name == "ToggleObjectOn"
         elif action_name == "BreakObject":
-            obj, err = self._find_target_object(params.get("objectId"))
+            obj, err = self._find_target_object(
+                agent, params.get("objectId"), force_action=force_action
+            )
             if obj is None:
                 success, error_msg = False, err
-            elif obj.category not in BREAKABLE_CATEGORIES:
+            elif not force_action and obj.category not in BREAKABLE_CATEGORIES:
                 success, error_msg = False, f"Object '{obj.object_id}' is not breakable."
             else:
                 obj.is_broken = True
         elif action_name == "SliceObject":
-            obj, err = self._find_target_object(params.get("objectId"))
+            obj, err = self._find_target_object(
+                agent, params.get("objectId"), force_action=force_action
+            )
             if obj is None:
                 success, error_msg = False, err
-            elif obj.category not in SLICEABLE_CATEGORIES:
+            elif not force_action and obj.category not in SLICEABLE_CATEGORIES:
                 success, error_msg = False, f"Object '{obj.object_id}' is not sliceable."
             else:
                 obj.is_sliced = True
         elif action_name in ("DirtyObject", "CleanObject"):
-            obj, err = self._find_target_object(params.get("objectId"))
+            obj, err = self._find_target_object(
+                agent, params.get("objectId"), force_action=force_action
+            )
             if obj is None:
                 success, error_msg = False, err
             else:
                 obj.is_dirty = action_name == "DirtyObject"
         elif action_name == "CookObject":
-            obj, err = self._find_target_object(params.get("objectId"))
+            obj, err = self._find_target_object(
+                agent, params.get("objectId"), force_action=force_action
+            )
             if obj is None:
                 success, error_msg = False, err
-            elif obj.category not in COOKABLE_CATEGORIES:
+            elif not force_action and obj.category not in COOKABLE_CATEGORIES:
                 success, error_msg = False, f"Object '{obj.object_id}' is not cookable."
             else:
                 obj.is_cooked = True
         elif action_name in ("FillObjectWithLiquid", "EmptyLiquidFromObject"):
-            obj, err = self._find_target_object(params.get("objectId"))
+            obj, err = self._find_target_object(
+                agent, params.get("objectId"), force_action=force_action
+            )
             if obj is None:
                 success, error_msg = False, err
             else:
@@ -637,7 +781,7 @@ class Controller:
                 opos = self.data.xpos[obj.root_body_id][:2]
                 poses = []
                 for p in self.get_reachable_positions():
-                    dx, dy = opos[0] - p["x"], opos[1] - p["y"]
+                    dx, dy = opos[0] - p["x"], opos[1] - p["z"]
                     if math.hypot(dx, dy) <= self.visibility_distance:
                         yaw = math.degrees(math.atan2(dy, dx)) % 360.0
                         poses.append({
@@ -657,7 +801,7 @@ class Controller:
             else:
                 px = min(self.width - 1, max(0, int(nx * self.width)))
                 py = min(self.height - 1, max(0, int(ny * self.height)))
-                seg = self._render_raw_segmentation()
+                seg = self._render_raw_segmentation(agent)
                 gid = int(seg[py, px, 0])
                 if gid >= 0:
                     bid = int(self.model.geom_bodyid[gid])
@@ -672,57 +816,122 @@ class Controller:
             steps = max(1, int(round(float(params.get("timeStep", 0.02)) / self.model.opt.timestep)))
             for _ in range(steps):
                 mujoco.mj_step(self.model, self.data)
-                self._update_held_object_pose()
+                self._update_held_objects()
         else:
             success = False
             error_msg = f"Unsupported action: {action_name}"
 
-        self._update_held_object_pose()
+        self._update_held_objects()
+        is_query_action = action_name in (
+            "ObjectNavExpertAction",
+            "GetReachablePositions",
+            "GetInteractablePoses",
+            "GetMapViewCameraProperties",
+            "GetObjectInFrame",
+        )
+        if is_query_action and self.last_event is not None:
+            # Query-only actions do not advance physics or alter scene visuals.
+            self.last_event.metadata["lastAction"] = action_name
+            self.last_event.metadata["lastActionSuccess"] = success
+            self.last_event.metadata["errorMessage"] = error_msg
+            self.last_event.metadata["actionReturn"] = action_return
+            return self.last_event
+
         if self._auto_sim and self.physics_steps > 0 and action_name != "AdvancePhysicsStep":
             for _ in range(self.physics_steps):
                 mujoco.mj_step(self.model, self.data)
-                self._update_held_object_pose()
+                self._update_held_objects()
         else:
             mujoco.mj_forward(self.model, self.data)
 
-        self.last_event = self._build_event(action_name, success, error_msg, action_return)
+        self.last_event = self._build_multi_event(
+            action_name, success, error_msg, action_return, active_agent=agent_id
+        )
         return self.last_event
 
-    def _build_camera(self) -> mujoco.MjvCamera:
+    def _build_camera(self, agent: _AgentState) -> mujoco.MjvCamera:
         cam = mujoco.MjvCamera()
         cam.type = mujoco.mjtCamera.mjCAMERA_FREE
-        fwd = self._forward_vec(include_pitch=True)
+        fwd = self._forward_vec(agent, include_pitch=True)
         dist = 0.01
-        cam.lookat[:] = self._agent_pos + fwd * dist
+        cam.lookat[:] = agent.pos + fwd * dist
         cam.distance = dist
-        cam.azimuth = self._agent_yaw_deg
-        cam.elevation = self._agent_pitch_deg
+        cam.azimuth = agent.yaw_deg
+        cam.elevation = agent.pitch_deg
         return cam
 
-    def _render_raw_segmentation(self) -> np.ndarray:
-        assert self._seg_renderer is not None
-        cam = self._build_camera()
-        self._seg_renderer.update_scene(self.data, camera=cam)
-        return self._seg_renderer.render()
+    def _get_renderers(self) -> tuple[mujoco.Renderer, mujoco.Renderer | None, mujoco.Renderer]:
+        tid = threading.get_ident()
+        if tid not in self._renderers_by_thread:
+            rgb_r = mujoco.Renderer(self.model, height=self.height, width=self.width)
+            depth_r: mujoco.Renderer | None = None
+            if self.render_depth:
+                depth_r = mujoco.Renderer(self.model, height=self.height, width=self.width)
+                depth_r.enable_depth_rendering()
+            seg_r = mujoco.Renderer(self.model, height=self.height, width=self.width)
+            seg_r.enable_segmentation_rendering()
+            self._renderers_by_thread[tid] = (rgb_r, depth_r, seg_r)
+        return self._renderers_by_thread[tid]
 
-    def _build_event(
+    def _render_raw_segmentation(self, agent: _AgentState) -> np.ndarray:
+        _, _, seg_r = self._get_renderers()
+        cam = self._build_camera(agent)
+        seg_r.update_scene(self.data, camera=cam)
+        return seg_r.render()
+
+    def _render_third_party_frames(self) -> list[np.ndarray]:
+        if not self._third_party_cameras:
+            return []
+        rgb_r, _, _ = self._get_renderers()
+        frames: list[np.ndarray] = []
+        ceiling_ids = [
+            i
+            for i in range(self.model.ngeom)
+            if "ceiling" in self.model.body(self.model.geom_bodyid[i]).name.lower()
+        ]
+        saved_rgba = self.model.geom_rgba[ceiling_ids].copy() if ceiling_ids else None
+        if ceiling_ids:
+            self.model.geom_rgba[ceiling_ids, 3] = 0.0
+        try:
+            for cam_cfg in self._third_party_cameras:
+                cam = mujoco.MjvCamera()
+                cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+                pos = cam_cfg.get("position")
+                if pos is not None:
+                    cam.lookat[:] = [float(pos["x"]), float(pos["z"]), 0.5]
+                    cam.distance = max(2.0, float(pos.get("y", 5.0)))
+                else:
+                    cam.lookat[:] = [float(self.model.stat.center[0]), float(self.model.stat.center[1]), 0.5]
+                    cam.distance = max(4.0, float(self.model.stat.extent) * 0.75)
+                cam.azimuth = -90.0
+                cam.elevation = -89.9
+                rgb_r.update_scene(self.data, camera=cam)
+                frames.append(rgb_r.render().copy())
+        finally:
+            if ceiling_ids and saved_rgba is not None:
+                self.model.geom_rgba[ceiling_ids] = saved_rgba
+        return frames
+
+    def _build_single_event(
         self,
+        agent: _AgentState,
         action_name: str,
         success: bool,
         error_msg: str,
-        action_return: Any = None,
+        action_return: Any,
+        third_party_frames: list[np.ndarray],
     ) -> Event:
-        assert self._renderer is not None
-        cam = self._build_camera()
-        self._renderer.update_scene(self.data, camera=cam)
-        rgb = self._renderer.render().copy()
+        rgb_r, depth_r, _ = self._get_renderers()
+        cam = self._build_camera(agent)
+        rgb_r.update_scene(self.data, camera=cam)
+        rgb = rgb_r.render().copy()
 
         depth: np.ndarray | None = None
-        if self._depth_renderer is not None:
-            self._depth_renderer.update_scene(self.data, camera=cam)
-            depth = self._depth_renderer.render().copy()
+        if depth_r is not None:
+            depth_r.update_scene(self.data, camera=cam)
+            depth = depth_r.render().copy()
 
-        seg_raw = self._render_raw_segmentation()
+        seg_raw = self._render_raw_segmentation(agent)
         geom_ids = seg_raw[:, :, 0]
         visible_obj_ids: set[str] = set()
         for gid in np.unique(geom_ids):
@@ -755,17 +964,22 @@ class Controller:
 
         for obj in self._objects.values():
             pos = self.data.xpos[obj.root_body_id]
-            dist = float(np.linalg.norm(pos - self._agent_pos))
+            thor_pos = _mj_to_thor_pos(pos)
+            dist = float(np.linalg.norm(pos - agent.pos))
             visible = (obj.object_id in visible_obj_ids) and (dist <= self.visibility_distance)
-            is_held = obj.object_id == self._held_object_id
+            is_held = obj.object_id == agent.held_object_id
 
             entry = {
                 "objectId": obj.object_id,
                 "name": obj.hash_name,
                 "assetId": obj.asset_id,
                 "objectType": obj.category,
-                "position": {"x": float(pos[0]), "y": float(pos[1]), "z": float(pos[2])},
+                "position": thor_pos,
                 "rotation": {"x": 0.0, "y": 0.0, "z": 0.0},
+                "axisAlignedBoundingBox": {
+                    "center": thor_pos,
+                    "size": {"x": 0.3, "y": 0.3, "z": 0.3},
+                },
                 "distance": dist,
                 "visible": visible,
                 "pickupable": not obj.is_static and obj.free_qpos_adr is not None,
@@ -801,14 +1015,10 @@ class Controller:
             "screenHeight": self.height,
             "fov": self.field_of_view,
             "agent": {
-                "position": {
-                    "x": float(self._agent_pos[0]),
-                    "y": float(self._agent_pos[1]),
-                    "z": float(self._agent_pos[2]),
-                },
-                "rotation": {"x": 0.0, "y": float(self._agent_yaw_deg), "z": 0.0},
-                "cameraHorizon": float(self._agent_pitch_deg),
-                "isStanding": self._is_standing,
+                "position": _mj_to_thor_pos(agent.pos),
+                "rotation": {"x": 0.0, "y": float(agent.yaw_deg), "z": 0.0},
+                "cameraHorizon": float(agent.pitch_deg),
+                "isStanding": agent.is_standing,
             },
             "objects": objects_meta,
             "inventoryObjects": inventory,
@@ -820,15 +1030,43 @@ class Controller:
             instance_segmentation_frame=seg_frame,
             instance_detections2D=detections_2d,
             color_to_object_id=color_to_oid,
+            third_party_camera_frames=third_party_frames,
         )
+
+    def _build_multi_event(
+        self,
+        action_name: str,
+        success: bool,
+        error_msg: str,
+        action_return: Any = None,
+        active_agent: int = 0,
+    ) -> Event:
+        tp_frames = self._render_third_party_frames()
+        per_agent = [
+            self._build_single_event(
+                ag,
+                action_name,
+                success,
+                error_msg,
+                action_return if idx == active_agent else None,
+                tp_frames,
+            )
+            for idx, ag in enumerate(self._agents)
+        ]
+        primary = per_agent[active_agent] if 0 <= active_agent < len(per_agent) else per_agent[0]
+        primary.events = per_agent
+        return primary
 
     def stop(self) -> None:
         """Release MuJoCo rendering resources."""
-        for attr in ("_renderer", "_depth_renderer", "_seg_renderer"):
-            r = getattr(self, attr, None)
-            if r is not None:
-                r.close()
-                setattr(self, attr, None)
+        for rgb_r, depth_r, seg_r in self._renderers_by_thread.values():
+            for r in (rgb_r, depth_r, seg_r):
+                if r is not None:
+                    try:
+                        r.close()
+                    except Exception:
+                        pass
+        self._renderers_by_thread.clear()
 
     def __enter__(self) -> Controller:
         return self

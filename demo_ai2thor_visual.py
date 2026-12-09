@@ -62,7 +62,7 @@ def render_topdown_with_agent(
     half_w_world = half_h_world  # square renderer
 
     ax = ctrl.last_event.metadata["agent"]["position"]["x"]
-    ay = ctrl.last_event.metadata["agent"]["position"]["y"]
+    ay = ctrl.last_event.metadata["agent"]["position"]["z"]
     yaw_deg = ctrl.last_event.metadata["agent"]["rotation"]["y"]
 
     px = int(size / 2.0 + ((ax - cx) / half_w_world) * (size / 2.0))
