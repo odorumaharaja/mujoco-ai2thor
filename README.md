@@ -42,3 +42,25 @@ uv run python demo_ai2thor_visual.py --scene FloorPlan1
 # Interactive 3D MuJoCo viewer (requires GUI display)
 uv run python demo_ai2thor_visual.py --scene FloorPlan1 --interactive
 ```
+
+### 4. Python API (`mujoco_ai2thor`)
+
+```python
+from mujoco_ai2thor import Controller, CloudRendering
+
+with Controller(
+    platform=CloudRendering,
+    scene="FloorPlan1",
+    renderDepthImage=True,
+    renderInstanceSegmentation=True,
+) as controller:
+    event = controller.step("MoveAhead")
+    print(event.frame.shape, event.depth_frame.shape, len(event.instance_detections2D))
+```
+
+### 5. Run Tests
+
+```bash
+uv run python -m unittest discover -s tests -v
+```
+
