@@ -19,6 +19,13 @@ from typing import Any
 import mujoco
 import numpy as np
 
+from mujoco_ai2thor.robots import (
+    AGENT_MODE_TO_ROBOT,
+    download_robot,
+    load_robot_visual_spec,
+    resolve_robot_xml,
+)
+
 DEFAULT_ASSETS_DIR = Path(__file__).resolve().parents[2] / "assets" / "mujoco" / "scenes" / "ithor"
 
 # Heuristic category traits matching AI2-THOR object properties
@@ -152,6 +159,8 @@ class Controller:
         snapToGrid: bool = True,
         agentMode: str = "default",
         agentCount: int = 1,
+        robot_type: str | None = None,
+        auto_download_robot: bool = False,
         assets_dir: str | Path | None = None,
         physics_steps_per_action: int = 10,
         agent_eye_height: float = 1.55,
@@ -170,6 +179,8 @@ class Controller:
         self.render_normals = renderNormalsImage
         self.snap_to_grid = snapToGrid
         self.agent_mode = agentMode
+        self.robot_type = robot_type or AGENT_MODE_TO_ROBOT.get(agentMode, "rby1")
+        self.auto_download_robot = auto_download_robot
         self.agent_count = max(1, int(agentCount))
         self.physics_steps = physics_steps_per_action
         self.standing_eye_height = agent_eye_height
@@ -185,6 +196,8 @@ class Controller:
         self._objects: dict[str, _SceneObject] = {}
         self._body_to_obj_id: dict[int, str] = {}
         self._agents: list[_AgentState] = []
+        self._agent_geom_ids: list[list[int]] = []
+        self._agent_mocap_ids: list[int] = []
         self._third_party_cameras: list[dict[str, Any]] = []
         self._cached_nav_grid: tuple[float, list[tuple[float, float]]] | None = None
 
@@ -267,27 +280,103 @@ class Controller:
                 for _ in range(self.agent_count)
             ]
 
+    def _compile_model_with_agents(self, xml_path: Path, num_agents: int) -> mujoco.MjModel:
+        """Load MJCF via MjSpec and inject visible 3D robot mocap bodies for each agent."""
+        spec = mujoco.MjSpec.from_file(str(xml_path))
+        robots_dir = self.scenes_dir.parent.parent / "robots"
+        robot_xml = resolve_robot_xml(self.robot_type, robots_dir=robots_dir)
+        if robot_xml is None and self.auto_download_robot:
+            robot_xml = download_robot(self.robot_type, assets_root=self.scenes_dir.parents[2])
+
+        if robot_xml is not None and robot_xml.is_file():
+            for i in range(num_agents):
+                mocap_b = spec.worldbody.add_body(name=f"__agent_{i}__", mocap=True, pos=[0, 0, 0])
+                mount = mocap_b.add_site(name=f"__agent_{i}_mount__")
+                spec.attach(
+                    load_robot_visual_spec(robot_xml),
+                    prefix=f"__agent_{i}__/",
+                    site=mount,
+                )
+            return spec.compile()
+
+        palette = [
+            [0.18, 0.52, 0.95, 1.0],
+            [0.95, 0.45, 0.15, 1.0],
+            [0.15, 0.78, 0.45, 1.0],
+            [0.75, 0.30, 0.90, 1.0],
+        ]
+        for i in range(num_agents):
+            color = palette[i % len(palette)]
+            b = spec.worldbody.add_body(name=f"__agent_{i}__", mocap=True, pos=[0, 0, 0])
+            b.add_geom(
+                name=f"__agent_{i}_base__",
+                type=mujoco.mjtGeom.mjGEOM_CYLINDER,
+                size=[0.19, 0.07, 0.0],
+                pos=[0.0, 0.0, 0.07],
+                rgba=color,
+                contype=0,
+                conaffinity=0,
+            )
+            b.add_geom(
+                name=f"__agent_{i}_head__",
+                type=mujoco.mjtGeom.mjGEOM_BOX,
+                size=[0.12, 0.14, 0.09],
+                pos=[0.02, 0.0, 1.40],
+                rgba=color,
+                contype=0,
+                conaffinity=0,
+            )
+        return spec.compile()
+
+    def _index_agent_bodies(self, num_agents: int) -> None:
+        self._agent_mocap_ids = []
+        self._agent_geom_ids = []
+        for i in range(num_agents):
+            prefix = f"__agent_{i}__"
+            bid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, prefix)
+            mocap_id = int(self.model.body_mocapid[bid]) if bid >= 0 else -1
+            self._agent_mocap_ids.append(mocap_id)
+            gids = [
+                g
+                for g in range(self.model.ngeom)
+                if self.model.body(int(self.model.geom_bodyid[g])).name.startswith(prefix)
+            ]
+            self._agent_geom_ids.append(gids)
+
+    def _sync_agent_mocap_poses(self) -> None:
+        for i, ag in enumerate(self._agents):
+            if i < len(self._agent_mocap_ids) and self._agent_mocap_ids[i] >= 0:
+                mid = self._agent_mocap_ids[i]
+                self.data.mocap_pos[mid] = [float(ag.pos[0]), float(ag.pos[1]), 0.0]
+                half = math.radians(ag.yaw_deg) * 0.5
+                self.data.mocap_quat[mid] = [math.cos(half), 0.0, 0.0, math.sin(half)]
+
     def reset(self, scene: str | None = None, **kwargs: Any) -> Event:
         """Load or reset *scene* and place agent(s) at collision-free starting poses."""
         if scene is not None:
             self.scene_name = scene
+        if "agentCount" in kwargs:
+            self.agent_count = max(1, int(kwargs["agentCount"]))
 
         self.stop()
         xml_path, meta_path = self._resolve_scene_files(self.scene_name)
 
-        self.model = mujoco.MjModel.from_xml_path(str(xml_path))
+        self.model = self._compile_model_with_agents(xml_path, self.agent_count)
         self.model.vis.global_.fovy = self.field_of_view
         self.model.vis.global_.offwidth = max(int(self.model.vis.global_.offwidth), self.width)
         self.model.vis.global_.offheight = max(int(self.model.vis.global_.offheight), self.height)
         self.data = mujoco.MjData(self.model)
         mujoco.mj_forward(self.model, self.data)
+        self._index_agent_bodies(self.agent_count)
 
         self._get_renderers()
 
         self._load_objects(meta_path)
         self._third_party_cameras.clear()
         self._cached_nav_grid = None
-        self._init_agents(int(kwargs.get("agentCount", self.agent_count)))
+        self._init_agents(self.agent_count)
+        self._sync_agent_mocap_poses()
+        mujoco.mj_forward(self.model, self.data)
 
         self.last_event = self._build_multi_event("Initialize", True, "", active_agent=0)
         return self.last_event
@@ -554,7 +643,10 @@ class Controller:
                 self.field_of_view = float(params["fieldOfView"])
                 self.model.vis.global_.fovy = self.field_of_view
             if "agentCount" in params:
-                self._init_agents(int(params["agentCount"]))
+                new_count = max(1, int(params["agentCount"]))
+                if new_count != len(self._agent_mocap_ids):
+                    return self.reset(self.scene_name, agentCount=new_count)
+                self._init_agents(new_count)
         elif action_name in ("Pass", "Done"):
             pass
         elif action_name == "MoveAhead":
@@ -822,6 +914,7 @@ class Controller:
             error_msg = f"Unsupported action: {action_name}"
 
         self._update_held_objects()
+        self._sync_agent_mocap_poses()
         is_query_action = action_name in (
             "ObjectNavExpertAction",
             "GetReachablePositions",
@@ -914,6 +1007,7 @@ class Controller:
 
     def _build_single_event(
         self,
+        agent_idx: int,
         agent: _AgentState,
         action_name: str,
         success: bool,
@@ -923,15 +1017,25 @@ class Controller:
     ) -> Event:
         rgb_r, depth_r, _ = self._get_renderers()
         cam = self._build_camera(agent)
-        rgb_r.update_scene(self.data, camera=cam)
-        rgb = rgb_r.render().copy()
 
-        depth: np.ndarray | None = None
-        if depth_r is not None:
-            depth_r.update_scene(self.data, camera=cam)
-            depth = depth_r.render().copy()
+        # Hide only this agent's own 3D body from its own first-person camera
+        own_gids = self._agent_geom_ids[agent_idx] if agent_idx < len(self._agent_geom_ids) else []
+        saved_rgba = self.model.geom_rgba[own_gids].copy() if own_gids else None
+        if own_gids:
+            self.model.geom_rgba[own_gids, 3] = 0.0
+        try:
+            rgb_r.update_scene(self.data, camera=cam)
+            rgb = rgb_r.render().copy()
 
-        seg_raw = self._render_raw_segmentation(agent)
+            depth: np.ndarray | None = None
+            if depth_r is not None:
+                depth_r.update_scene(self.data, camera=cam)
+                depth = depth_r.render().copy()
+
+            seg_raw = self._render_raw_segmentation(agent)
+        finally:
+            if own_gids and saved_rgba is not None:
+                self.model.geom_rgba[own_gids] = saved_rgba
         geom_ids = seg_raw[:, :, 0]
         visible_obj_ids: set[str] = set()
         for gid in np.unique(geom_ids):
@@ -1044,6 +1148,7 @@ class Controller:
         tp_frames = self._render_third_party_frames()
         per_agent = [
             self._build_single_event(
+                idx,
                 ag,
                 action_name,
                 success,
