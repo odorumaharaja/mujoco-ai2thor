@@ -71,6 +71,22 @@ def _thor_to_mj_xy(pos: dict[str, float]) -> np.ndarray:
     return np.array([float(pos["x"]), float(pos["z"])], dtype=np.float64)
 
 
+def _thor_to_mj_yaw(thor_yaw_deg: float) -> float:
+    """Convert AI2-THOR yaw (0=+Z_thor/+Y_mj, CW+) to MuJoCo azimuth (0=+X_mj, CCW+)."""
+    return (90.0 - thor_yaw_deg) % 360.0
+
+
+def _mj_quat_to_thor_euler(quat: np.ndarray) -> dict[str, float]:
+    """Convert MuJoCo Z-up quaternion (w, x, y, z) to approximate AI2-THOR Y-up Euler degrees."""
+    w, x, y, z = float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3])
+    # MuJoCo Z-up yaw around Z -> AI2-THOR yaw around Y
+    siny_cosp = 2.0 * (w * z + x * y)
+    cosy_cosp = 1.0 - 2.0 * (y * y + z * z)
+    mj_yaw_deg = math.degrees(math.atan2(siny_cosp, cosy_cosp))
+    thor_yaw_deg = (90.0 - mj_yaw_deg) % 360.0
+    return {"x": 0.0, "y": thor_yaw_deg, "z": 0.0}
+
+
 @dataclass
 class Event:
     """AI2-THOR-compatible step result (supports single-agent and multi-agent `.events`)."""
@@ -108,8 +124,8 @@ class Event:
 @dataclass
 class _AgentState:
     pos: np.ndarray
-    yaw_deg: float = 0.0
-    pitch_deg: float = 0.0
+    thor_yaw_deg: float = 0.0  # AI2-THOR convention: 0=+Z_thor (+Y_mj), CW+ (RotateRight+)
+    thor_horizon_deg: float = 0.0  # AI2-THOR convention: positive=LookDown, negative=LookUp
     is_standing: bool = True
     held_object_id: str | None = None
     hand_offset: np.ndarray = field(
@@ -348,7 +364,7 @@ class Controller:
             if i < len(self._agent_mocap_ids) and self._agent_mocap_ids[i] >= 0:
                 mid = self._agent_mocap_ids[i]
                 self.data.mocap_pos[mid] = [float(ag.pos[0]), float(ag.pos[1]), 0.0]
-                half = math.radians(ag.yaw_deg) * 0.5
+                half = math.radians(_thor_to_mj_yaw(ag.thor_yaw_deg)) * 0.5
                 self.data.mocap_quat[mid] = [math.cos(half), 0.0, 0.0, math.sin(half)]
 
     def reset(self, scene: str | None = None, **kwargs: Any) -> Event:
@@ -438,20 +454,33 @@ class Controller:
 
     @staticmethod
     def _forward_vec(agent: _AgentState, include_pitch: bool = False) -> np.ndarray:
-        yaw = math.radians(agent.yaw_deg)
-        pitch = math.radians(agent.pitch_deg) if include_pitch else 0.0
-        cp = math.cos(pitch)
+        mj_yaw = math.radians(_thor_to_mj_yaw(agent.thor_yaw_deg))
+        mj_pitch = math.radians(-agent.thor_horizon_deg) if include_pitch else 0.0
+        cp = math.cos(mj_pitch)
         return np.array(
-            [cp * math.cos(yaw), cp * math.sin(yaw), math.sin(pitch)],
+            [cp * math.cos(mj_yaw), cp * math.sin(mj_yaw), math.sin(mj_pitch)],
             dtype=np.float64,
         )
 
     @staticmethod
     def _right_vec(agent: _AgentState) -> np.ndarray:
-        yaw = math.radians(agent.yaw_deg)
-        return np.array([math.sin(yaw), -math.cos(yaw), 0.0], dtype=np.float64)
+        mj_yaw = math.radians(_thor_to_mj_yaw(agent.thor_yaw_deg))
+        return np.array([math.sin(mj_yaw), -math.cos(mj_yaw), 0.0], dtype=np.float64)
 
-    def _is_position_free(self, xy: np.ndarray, radius: float = 0.22) -> bool:
+    def _is_position_free(
+        self,
+        xy: np.ndarray,
+        radius: float = 0.28,
+        ignore_agent: _AgentState | None = None,
+        check_agents: bool = True,
+    ) -> bool:
+        if check_agents:
+            for other in self._agents:
+                if other is ignore_agent:
+                    continue
+                if math.hypot(float(xy[0] - other.pos[0]), float(xy[1] - other.pos[1])) < 0.55:
+                    return False
+
         geomid_out = np.zeros(1, dtype=np.int32)
         floor_hit = mujoco.mj_ray(
             self.model,
@@ -491,13 +520,33 @@ class Controller:
         while x <= max_x:
             y = math.ceil(min_y / step) * step
             while y <= max_y:
-                if self._is_position_free(np.array([x, y], dtype=np.float64)):
+                if self._is_position_free(np.array([x, y], dtype=np.float64), check_agents=False):
                     positions.append({"x": round(x, 3), "y": self.standing_eye_height, "z": round(y, 3)})
                 y += step
             x += step
         return positions
 
-    def _next_nav_waypoint(self, start_xy: np.ndarray, goal_xy: np.ndarray) -> np.ndarray:
+    def _is_segment_free(
+        self,
+        p1: tuple[float, float],
+        p2: tuple[float, float],
+        ignore_agent: _AgentState | None = None,
+    ) -> bool:
+        dist = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+        steps = max(1, int(math.ceil(dist / 0.15)))
+        for s in range(1, steps + 1):
+            t = s / steps
+            pt = np.array([p1[0] + (p2[0] - p1[0]) * t, p1[1] + (p2[1] - p1[1]) * t], dtype=np.float64)
+            if not self._is_position_free(pt, ignore_agent=ignore_agent):
+                return False
+        return True
+
+    def _next_nav_waypoint(
+        self,
+        start_xy: np.ndarray,
+        goal_xy: np.ndarray,
+        ignore_agent: _AgentState | None = None,
+    ) -> np.ndarray:
         """Compute next collision-free waypoint from *start_xy* toward *goal_xy* via BFS."""
         if self._cached_nav_grid is None or self._cached_nav_grid[0] != self.grid_size:
             pts = [(p["x"], p["z"]) for p in self.get_reachable_positions()]
@@ -523,8 +572,9 @@ class Controller:
             cx, cy = pts[cur]
             for nxt, (nx, ny) in enumerate(pts):
                 if nxt not in parent and math.hypot(nx - cx, ny - cy) <= max_edge:
-                    parent[nxt] = cur
-                    q.append(nxt)
+                    if self._is_segment_free((cx, cy), (nx, ny), ignore_agent=ignore_agent):
+                        parent[nxt] = cur
+                        q.append(nxt)
 
         if goal_idx not in parent:
             return goal_xy
@@ -534,9 +584,15 @@ class Controller:
             node = parent[node]  # type: ignore[assignment]
         return np.array(pts[node], dtype=np.float64)
 
-    def _move(self, agent: _AgentState, delta_xy: np.ndarray) -> tuple[bool, str]:
+    def _move(self, agent: _AgentState, delta_xy: np.ndarray, force_action: bool = False) -> tuple[bool, str]:
         dist = float(np.linalg.norm(delta_xy))
         if dist < 1e-6:
+            return True, ""
+
+        target = agent.pos[:2] + delta_xy
+        if force_action and self._is_position_free(target, ignore_agent=agent):
+            agent.pos[0] = float(target[0])
+            agent.pos[1] = float(target[1])
             return True, ""
 
         steps = max(1, int(math.ceil(dist / 0.1)))
@@ -544,7 +600,7 @@ class Controller:
         inc = delta_xy / steps
         for _ in range(steps):
             nxt = cur + inc
-            if not self._is_position_free(nxt):
+            if not self._is_position_free(nxt, ignore_agent=agent):
                 return False, "Blocked by obstacle or out of floor bounds."
             cur = nxt
 
@@ -651,28 +707,28 @@ class Controller:
             pass
         elif action_name == "MoveAhead":
             mag = float(params.get("moveMagnitude", self.grid_size))
-            success, error_msg = self._move(agent, self._forward_vec(agent)[:2] * mag)
+            success, error_msg = self._move(agent, self._forward_vec(agent)[:2] * mag, force_action=force_action)
         elif action_name == "MoveBack":
             mag = float(params.get("moveMagnitude", self.grid_size))
-            success, error_msg = self._move(agent, -self._forward_vec(agent)[:2] * mag)
+            success, error_msg = self._move(agent, -self._forward_vec(agent)[:2] * mag, force_action=force_action)
         elif action_name == "MoveRight":
             mag = float(params.get("moveMagnitude", self.grid_size))
-            success, error_msg = self._move(agent, self._right_vec(agent)[:2] * mag)
+            success, error_msg = self._move(agent, self._right_vec(agent)[:2] * mag, force_action=force_action)
         elif action_name == "MoveLeft":
             mag = float(params.get("moveMagnitude", self.grid_size))
-            success, error_msg = self._move(agent, -self._right_vec(agent)[:2] * mag)
+            success, error_msg = self._move(agent, -self._right_vec(agent)[:2] * mag, force_action=force_action)
         elif action_name == "RotateLeft":
             deg = float(params.get("degrees", self.rotate_step_degrees))
-            agent.yaw_deg = (agent.yaw_deg + deg) % 360.0
+            agent.thor_yaw_deg = (agent.thor_yaw_deg - deg) % 360.0
         elif action_name == "RotateRight":
             deg = float(params.get("degrees", self.rotate_step_degrees))
-            agent.yaw_deg = (agent.yaw_deg - deg) % 360.0
+            agent.thor_yaw_deg = (agent.thor_yaw_deg + deg) % 360.0
         elif action_name == "LookUp":
             deg = float(params.get("degrees", 30.0))
-            agent.pitch_deg = min(60.0, agent.pitch_deg + deg)
+            agent.thor_horizon_deg = max(-60.0, agent.thor_horizon_deg - deg)
         elif action_name == "LookDown":
             deg = float(params.get("degrees", 30.0))
-            agent.pitch_deg = max(-60.0, agent.pitch_deg - deg)
+            agent.thor_horizon_deg = min(60.0, agent.thor_horizon_deg + deg)
         elif action_name == "Crouch":
             agent.is_standing = False
             agent.pos[2] = self.crouch_eye_height
@@ -683,7 +739,7 @@ class Controller:
             pos = params.get("position")
             if pos is not None:
                 target_xy = _thor_to_mj_xy(pos)
-                if force_action or self._is_position_free(target_xy, radius=0.18):
+                if force_action or self._is_position_free(target_xy, radius=0.28, ignore_agent=agent):
                     agent.pos[0] = float(target_xy[0])
                     agent.pos[1] = float(target_xy[1])
                     if "y" in pos:
@@ -692,9 +748,9 @@ class Controller:
                     success, error_msg = False, "Teleport target position is blocked."
             if success and "rotation" in params:
                 rot = params["rotation"]
-                agent.yaw_deg = float(rot["y"] if isinstance(rot, dict) else rot) % 360.0
+                agent.thor_yaw_deg = float(rot["y"] if isinstance(rot, dict) else rot) % 360.0
             if success and "horizon" in params:
-                agent.pitch_deg = max(-60.0, min(60.0, float(params["horizon"])))
+                agent.thor_horizon_deg = max(-60.0, min(60.0, float(params["horizon"])))
             if success and "standing" in params:
                 agent.is_standing = bool(params["standing"])
                 agent.pos[2] = (
@@ -710,10 +766,11 @@ class Controller:
                 if dist <= max(0.25, self.grid_size * 0.9):
                     action_return = None
                 else:
-                    waypoint_xy = self._next_nav_waypoint(agent.pos[:2], target_xy)
+                    waypoint_xy = self._next_nav_waypoint(agent.pos[:2], target_xy, ignore_agent=agent)
                     delta = waypoint_xy - agent.pos[:2]
-                    desired_yaw = math.degrees(math.atan2(delta[1], delta[0])) % 360.0
-                    diff = (desired_yaw - agent.yaw_deg + 180.0) % 360.0 - 180.0
+                    desired_mj_yaw = math.degrees(math.atan2(delta[1], delta[0])) % 360.0
+                    cur_mj_yaw = _thor_to_mj_yaw(agent.thor_yaw_deg)
+                    diff = (desired_mj_yaw - cur_mj_yaw + 180.0) % 360.0 - 180.0
                     if abs(diff) > max(15.0, self.rotate_step_degrees * 0.6):
                         action_return = "RotateLeft" if diff > 0 else "RotateRight"
                     else:
@@ -875,12 +932,12 @@ class Controller:
                 for p in self.get_reachable_positions():
                     dx, dy = opos[0] - p["x"], opos[1] - p["z"]
                     if math.hypot(dx, dy) <= self.visibility_distance:
-                        yaw = math.degrees(math.atan2(dy, dx)) % 360.0
+                        thor_yaw = math.degrees(math.atan2(dx, dy)) % 360.0
                         poses.append({
                             "x": p["x"],
                             "y": p["y"],
                             "z": p["z"],
-                            "rotation": yaw,
+                            "rotation": thor_yaw,
                             "horizon": 0.0,
                             "standing": True,
                         })
@@ -949,8 +1006,8 @@ class Controller:
         dist = 0.01
         cam.lookat[:] = agent.pos + fwd * dist
         cam.distance = dist
-        cam.azimuth = agent.yaw_deg
-        cam.elevation = agent.pitch_deg
+        cam.azimuth = _thor_to_mj_yaw(agent.thor_yaw_deg)
+        cam.elevation = -agent.thor_horizon_deg
         return cam
 
     def _get_renderers(self) -> tuple[mujoco.Renderer, mujoco.Renderer | None, mujoco.Renderer]:
@@ -1079,7 +1136,7 @@ class Controller:
                 "assetId": obj.asset_id,
                 "objectType": obj.category,
                 "position": thor_pos,
-                "rotation": {"x": 0.0, "y": 0.0, "z": 0.0},
+                "rotation": _mj_quat_to_thor_euler(self.data.xquat[obj.root_body_id]),
                 "axisAlignedBoundingBox": {
                     "center": thor_pos,
                     "size": {"x": 0.3, "y": 0.3, "z": 0.3},
@@ -1120,8 +1177,8 @@ class Controller:
             "fov": self.field_of_view,
             "agent": {
                 "position": _mj_to_thor_pos(agent.pos),
-                "rotation": {"x": 0.0, "y": float(agent.yaw_deg), "z": 0.0},
-                "cameraHorizon": float(agent.pitch_deg),
+                "rotation": {"x": 0.0, "y": float(agent.thor_yaw_deg), "z": 0.0},
+                "cameraHorizon": float(agent.thor_horizon_deg),
                 "isStanding": agent.is_standing,
             },
             "objects": objects_meta,
